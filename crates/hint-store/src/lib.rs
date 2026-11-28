@@ -1434,6 +1434,97 @@ mod tests {
         assert_eq!(version as usize, MIGRATIONS.len());
     }
 
+    /// 从 **V1 库**升级到当前版本：加列、老数据可读、新写入正常。
+    ///
+    /// ## 为什么需要
+    ///
+    /// `migration_runs_once_and_is_idempotent` 只在**已经是最新版**的库上重跑迁移，
+    /// 覆盖不到「老库缺列 → 升级补上」这条路。用户跨版本升级时走的正是那条路：
+    /// V1 时代的 `segments` 没有 `recovered` 列，升级后该列要存在且老行取默认值。
+    ///
+    /// 这条测试手工造一个 **user_version = 1、segments 缺 recovered** 的库，
+    /// 跑 `migrate` 后验证三件事。
+    #[test]
+    fn upgrade_from_v1_adds_column_and_keeps_old_rows() {
+        let conn = Connection::open_in_memory().expect("内存库");
+        // 造 V1 形态：只有第一段 schema，没有 recovered 列，版本记 1。
+        conn.execute_batch(SCHEMA_V1).expect("建 V1 表");
+        conn.execute_batch("PRAGMA user_version = 1;")
+            .expect("标记 V1");
+        conn.execute(
+            "INSERT INTO sessions (started_at, provider_id, model_id) VALUES (?1, ?2, ?3)",
+            params![1_798_000_000_000i64, "openai", "m"],
+        )
+        .expect("插 V1 会话");
+        // V1 形态的段落：不带 recovered 列
+        conn.execute(
+            "INSERT INTO segments (session_id, channel, start_ms, end_ms, text, is_echo) \
+             VALUES (1, 'system', 0, 1000, 'V1 老转录', 0)",
+            [],
+        )
+        .expect("插 V1 段落");
+
+        // 升级前的判据前提：确实缺列、版本确实是 1
+        let cols_before: Vec<String> = conn
+            .prepare("PRAGMA table_info(segments)")
+            .expect("读列")
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("映射")
+            .filter_map(std::result::Result::ok)
+            .collect();
+        assert!(
+            !cols_before.iter().any(|c| c == "recovered"),
+            "前提不成立：V1 库不该有 recovered 列，实际 {cols_before:?}"
+        );
+
+        migrate(&conn).expect("升级 V1 → 最新");
+
+        // ① 版本推进到最新、列已补上
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("读版本");
+        assert_eq!(version as usize, MIGRATIONS.len(), "升级后应是最新版本");
+        let cols_after: Vec<String> = conn
+            .prepare("PRAGMA table_info(segments)")
+            .expect("读列")
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("映射")
+            .filter_map(std::result::Result::ok)
+            .collect();
+        assert!(
+            cols_after.iter().any(|c| c == "recovered"),
+            "升级后应有 recovered 列，实际 {cols_after:?}"
+        );
+
+        // ② 老行仍可读，recovered 取默认 0（不是 NULL）
+        let (text, recovered): (String, i64) = conn
+            .query_row(
+                "SELECT text, recovered FROM segments WHERE session_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("读回 V1 老行");
+        assert_eq!(text, "V1 老转录");
+        assert_eq!(recovered, 0, "老行的 recovered 应取 DEFAULT 0");
+
+        // ③ 升级后新写入能带上 recovered=1（列真的可用，不是只加了名字）
+        conn.execute(
+            "INSERT INTO segments \
+             (session_id, channel, start_ms, end_ms, text, is_echo, recovered) \
+             VALUES (1, 'mic', 1000, 2000, '升级后新转录', 0, 1)",
+            [],
+        )
+        .expect("升级后新写入");
+        let new_recovered: i64 = conn
+            .query_row(
+                "SELECT recovered FROM segments WHERE text = '升级后新转录'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("读新行");
+        assert_eq!(new_recovered, 1, "升级后新行的 recovered 应能写入 1");
+    }
+
     #[test]
     fn create_and_end_session_roundtrip() {
         let (store, id) = store_with_session();

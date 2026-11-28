@@ -21,6 +21,60 @@ fix: 浮层几何恢复偏差诊断（临时调试日志）
 
 605 用例、tsc 0 错、eslint 0/0、rustfmt 干净。
 
+## [1.1.108] - 2026-11-29
+
+### 测试：V1 库升级到 V2 的完整链路
+
+#### 真机验证（14 项全部通过）
+
+**场景一：真实 V1 库升级（10/10）**
+
+手工造一个 `user_version = 1`、`segments` 缺 `recovered` 列的库，塞入 V1 时代的老
+数据，让应用打开它：
+
+| 判据 | 结果 |
+|---|---|
+| 初始确实是 V1、确实无 `recovered` 列 | ✓ |
+| 应用启动后 `user_version` → 2 | ✓ |
+| `recovered` 列已补上 | ✓ |
+| 老转录仍可读 | ✓ |
+| 老行 `recovered` 取默认 0 | ✓ |
+| 老答案仍可读 | ✓ |
+| IPC `session_detail` 能读到老会话 | ✓ |
+| `recovered` 字段有值（非 undefined）| ✓ |
+| 升级后新写入正常、`recovered=1` 生效 | ✓ |
+
+**场景二：迁移失败不破坏库（4/4）**
+
+造一个「V1 但 `recovered` 列已存在」的库——V2 的 `ALTER TABLE` 必然因列重复而
+失败：
+
+| 判据 | 结果 |
+|---|---|
+| `user_version` 停在前一版（事务已回滚）| ✓ |
+| 老数据未丢失 | ✓ |
+| **迁移失败不导致应用崩溃** | ✓ |
+| 库仍可读写 | ✓ |
+
+`migrate` 用 `BEGIN; <sql>; PRAGMA user_version = N; COMMIT;` 包住单条迁移，
+所以失败时整体回滚——库停在可重试的状态，而不是半升级的坏库。
+
+#### 补的测试（+1，Rust 34 → 35）
+
+`upgrade_from_v1_adds_column_and_keeps_old_rows`
+
+原有的 `migration_runs_once_and_is_idempotent` 只在**已是最新版**的库上重跑迁移，
+覆盖不到「老库缺列 → 升级补上」这条路。新测试手工造 V1 库后跑 `migrate`，验证：
+
+1. 版本推进到 `MIGRATIONS.len()`、`recovered` 列存在；
+2. 老行仍可读、`recovered` 取 `DEFAULT 0`（不是 NULL）；
+3. 升级后新写入能带上 `recovered=1`——列真的可用，不是只加了名字。
+
+还加了一条**前提断言**：先确认造的库确实缺 `recovered` 列。否则将来 `SCHEMA_V1`
+若被改动，这条测试会在「前提不成立」的情况下静默失去意义。
+
+Rust 测试 35 条（+1）、622 前端用例、tsc 0 错、eslint 0/0、rustfmt 干净。
+
 ## [1.1.107] - 2026-11-29
 
 ### 测试：Settings 字段的反向对等检查
