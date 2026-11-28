@@ -50,6 +50,13 @@ const INTENTIONALLY_FRONTEND_ABSENT: Record<string, string> = {
     "由热键/托盘单方面写入；前端不持有它，save_settings 里保留磁盘值（避免「前端读到 true、用户按热键改 false、再保存写回 true」的竞争）",
 };
 
+/**
+ * 有意不在后端结构里的前端字段。
+ *
+ * 目前为空——前端每个字段后端都认识。加条目必须写清理由。
+ */
+const INTENTIONALLY_BACKEND_ABSENT: Record<string, string> = {};
+
 function backendFields(): string[] {
   const start = rust.indexOf("pub struct Settings");
   if (start < 0) return [];
@@ -117,5 +124,49 @@ describe("Settings 字段对等：后端有的，前端类型也要有", () => {
     const fe = new Set(frontendFields());
     const missing = fakeBackend.filter((f) => !fe.has(f));
     expect(missing).toEqual(["definitelyMissingFieldXyz"]);
+  });
+});
+
+describe("Settings 字段对等：前端有的，后端也要有", () => {
+  /**
+   * 反向检查：前端类型里的每个字段，后端 `Settings` 都必须认识。
+   *
+   * ## 为什么需要
+   *
+   * 上面那组只查「后端有、前端无」——那是「保存时用默认值覆盖磁盘值」的方向。
+   * 反过来「前端有、后端无」是另一种静默失败：前端把字段写进保存载荷，后端
+   * serde 不认识就直接丢弃（`deny_unknown_fields` 没开时不会报错），于是：
+   *
+   * - 保存时界面提示成功；
+   * - 重启后再读，那个字段是 `undefined`；
+   * - 用户看到的是「我设的值自己变回去了」。
+   *
+   * 这类字段通常是**前端先加了字段、后端没跟上**（或后端字段改名后前端没改）。
+   */
+  it("前端每个字段后端都必须认识（或明确豁免）", () => {
+    const be = new Set(backendFields());
+    const extra = frontendFields().filter(
+      (f) => !be.has(f) && !(f in INTENTIONALLY_BACKEND_ABSENT),
+    );
+    expect(
+      extra,
+      `这些前端字段后端不认识，保存时会写进 settings.json 但读不回来：\n${extra.join("\n")}`,
+    ).toEqual([]);
+  });
+
+  it("反向豁免表里的字段必须真的不在后端结构里（防过期豁免）", () => {
+    const be = new Set(backendFields());
+    const stale = Object.keys(INTENTIONALLY_BACKEND_ABSENT).filter((f) => be.has(f));
+    expect(
+      stale,
+      `这些字段后端已经认识了，应从反向豁免表删除：\n${stale.join("\n")}`,
+    ).toEqual([]);
+  });
+
+  it("守卫本身有效：能检出后端不认识的字段（正向对照）", () => {
+    const fakeFrontend = ["baseUrl", "definitelyNotABackendFieldXyz"];
+    const be = new Set(backendFields());
+    const extra = fakeFrontend.filter((f) => !be.has(f));
+    expect(extra).toEqual(["definitelyNotABackendFieldXyz"]);
   });
 });
