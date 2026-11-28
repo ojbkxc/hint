@@ -1434,20 +1434,6 @@ mod tests {
         assert_eq!(version as usize, MIGRATIONS.len());
     }
 
-    #[test]
-    fn migration_runs_once_and_is_idempotent() {
-        let store = Store::open_in_memory().expect("打开内存库");
-        // 再跑一遍迁移不应报错，也不重复建表。
-        migrate(&store.conn).expect("重复迁移");
-        let version: i64 = store
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .expect("读取版本");
-        // 版本数必须等于迁移脚本个数（V2 加列后不再硬编码 1，
-        // 以后加 V3 只改 MIGRATIONS 常量）。
-        assert_eq!(version as usize, MIGRATIONS.len());
-    }
-
     /// `user_version = 0`（全新空库）一路升到最新：每个新用户都走这条路。
     ///
     /// ## 为什么单独测
