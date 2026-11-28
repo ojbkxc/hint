@@ -164,7 +164,7 @@ export function useSettingsForm(sessionRunning = false) {
       // 会话在跑时明确说明「本场不生效」：settings 在 start_session 时已快照，
       // 改代理/模型/协议只影响下一次会话。不说清楚，用户会以为保存失败。
       const lateNote = sessionRunning
-        ? "；代理、模型与协议对**正在进行的这场面试**不生效（会话启动时已固定），结束后重新开始面试才用新配置"
+        ? "；代理、模型、协议与音频设备对**正在进行的这场面试**不生效（会话启动时已固定），结束后重新开始面试才用新配置"
         : "";
       setStatus(
         present

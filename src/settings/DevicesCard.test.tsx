@@ -86,6 +86,8 @@ describe("DevicesCard —— 首次自动加载", () => {
     expect(within(kv).getByText("2")).toBeInTheDocument();
     expect(within(kv).getByText("1")).toBeInTheDocument();
     expect(screen.getByText(/双通道电平条在浮层底部实时跳动才算通过/)).toBeInTheDocument();
+    // 设备在会话开始那一刻固定：要提前说清，否则用户面试中途换设备以为会切。
+    expect(screen.getByText(/会话开始的那一刻固定/)).toBeInTheDocument();
   });
 });
 

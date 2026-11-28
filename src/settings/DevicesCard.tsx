@@ -137,6 +137,9 @@ export default function DevicesCard({ form, loaded, patch, loadDevices }: Props)
           <p className="muted small">
             选择后记得点「保存全部配置」。系统输出走 loopback 采集，对方的声音来自这里。
             双通道电平条在浮层底部实时跳动才算通过。
+            <br />
+            设备在**会话开始的那一刻固定**：面试进行中改这里不会切到新设备，结束后重新
+            开始面试才生效。中途插拔设备导致采集中断时，会话会自动结束并提示。
           </p>
         )}
       </div>

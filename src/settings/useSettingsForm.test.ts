@@ -840,6 +840,9 @@ describe("useSettingsForm —— 配置文件损坏提示", () => {
     expect(result.current.status).toContain("配置已保存");
     expect(result.current.status).toContain("不生效");
     expect(result.current.status).toContain("重新开始面试");
+    // 设备与代理同理：会话启动时快照，改这里不影响本场。
+    // 用户中途插拔耳机改设备，若不说明只会以为「换了没反应」。
+    expect(result.current.status).toContain("音频设备");
   });
 
   it("会话未进行时保存：提示里不出现「不生效」", async () => {
