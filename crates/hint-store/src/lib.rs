@@ -1434,6 +1434,112 @@ mod tests {
         assert_eq!(version as usize, MIGRATIONS.len());
     }
 
+    #[test]
+    fn migration_runs_once_and_is_idempotent() {
+        let store = Store::open_in_memory().expect("打开内存库");
+        // 再跑一遍迁移不应报错，也不重复建表。
+        migrate(&store.conn).expect("重复迁移");
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("读取版本");
+        // 版本数必须等于迁移脚本个数（V2 加列后不再硬编码 1，
+        // 以后加 V3 只改 MIGRATIONS 常量）。
+        assert_eq!(version as usize, MIGRATIONS.len());
+    }
+
+    /// `user_version = 0`（全新空库）一路升到最新：每个新用户都走这条路。
+    ///
+    /// ## 为什么单独测
+    ///
+    /// 上面的幂等测试跑在 `open_in_memory` 之后，那时迁移**已经**执行过——它验证
+    /// 的是「再跑一遍不出错」，不是「从 0 开始能建成完整的库」。
+    ///
+    /// 而 `user_version = 0` 意味着 `PRAGMA user_version` 读出来是 0，
+    /// `MIGRATIONS.iter().skip(0)` 会执行**全部**迁移：V1 建四张表 → V2 给
+    /// segments 加列。任何一条建表语句写错、或 V2 依赖的列在 V1 里不存在，
+    /// 新用户首次启动就会拿到一个残缺的库。
+    #[test]
+    fn fresh_database_starts_at_zero_and_migrates_to_latest() {
+        let conn = Connection::open_in_memory().expect("内存库");
+
+        // 前提断言：全新库确实从 0 开始，且没有任何业务表。
+        let version_before: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("读版本");
+        assert_eq!(version_before, 0, "全新库的 user_version 应为 0");
+        let tables_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
+                 AND name NOT LIKE 'sqlite_%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("数表");
+        assert_eq!(tables_before, 0, "全新库不该有任何业务表");
+
+        migrate(&conn).expect("从 0 升级到最新");
+
+        // ① 版本推进到脚本数量
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("读版本");
+        assert_eq!(
+            version as usize,
+            MIGRATIONS.len(),
+            "从 0 升级后应等于迁移脚本数量"
+        );
+
+        // ② V1 的四张表都在
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' \
+                 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .expect("准备查询")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("映射")
+            .filter_map(std::result::Result::ok)
+            .collect();
+        for expected in ["answers", "profiles", "segments", "sessions"] {
+            assert!(
+                tables.iter().any(|t| t == expected),
+                "从 0 升级后应有表 {expected}，实际 {tables:?}"
+            );
+        }
+
+        // ③ V2 的列存在（证明 skip(0) 真的跑完了整条链，不只是 V1）
+        let seg_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(segments)")
+            .expect("读列")
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("映射")
+            .filter_map(std::result::Result::ok)
+            .collect();
+        assert!(
+            seg_cols.iter().any(|c| c == "recovered"),
+            "从 0 升级后 segments 应有 recovered 列（说明 V2 也跑了），实际 {seg_cols:?}"
+        );
+
+        // ④ 新库能正常插入数据（外键与默认值都就绪）
+        conn.execute(
+            "INSERT INTO sessions (started_at, provider_id, model_id) VALUES (?1, ?2, ?3)",
+            params![1_799_000_000_000i64, "openai", "m"],
+        )
+        .expect("向新库插会话");
+        conn.execute(
+            "INSERT INTO segments \
+             (session_id, channel, start_ms, end_ms, text, is_echo, recovered) \
+             VALUES (1, 'system', 0, 900, '全新库第一条', 0, 0)",
+            [],
+        )
+        .expect("向新库插转录");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM segments", [], |row| row.get(0))
+            .expect("数转录");
+        assert_eq!(count, 1, "新库应能写入并读回");
+    }
+
     /// 从 **V1 库**升级到当前版本：加列、老数据可读、新写入正常。
     ///
     /// ## 为什么需要

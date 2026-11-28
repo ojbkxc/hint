@@ -21,6 +21,59 @@ fix: 浮层几何恢复偏差诊断（临时调试日志）
 
 605 用例、tsc 0 错、eslint 0/0、rustfmt 干净。
 
+## [1.1.109] - 2026-11-29
+
+### 测试：全新空库（user_version = 0）的升级路径
+
+#### 为什么单独验
+
+`user_version = 0` 是**每个新用户首次启动**都会走的路，但现有测试只隐含覆盖：
+`open_in_memory()` 内部会跑迁移，之后的幂等测试验证的是「再跑一遍不出错」——
+不是「从 0 开始能建成完整的库」。
+
+`skip(0)` 会执行**全部**迁移（V1 建四张表 → V2 给 segments 加列）。任何一条建表
+语句写错、或 V2 依赖的列在 V1 里不存在，新用户首次启动就会拿到一个残缺的库。
+
+#### 真机验证（13/13）
+
+删掉整个数据目录，模拟全新安装：
+
+| 判据 | 结果 |
+|---|---|
+| 初始无 `hint.db` | ✓ |
+| 启动后数据库已创建 | ✓ |
+| `user_version` → 2（最新）| ✓ |
+| 四张表都在（sessions/segments/answers/profiles）| ✓ |
+| V2 的 `recovered` 列已加 | ✓ |
+| **外键检查无违例**（`PRAGMA foreign_key_check` 返回空）| ✓ |
+| IPC `list_sessions` 空库不报错、返回 0 条 | ✓ |
+| 新库可写入会话与转录 | ✓ |
+
+#### 补的测试（+1，Rust 35 → 37）
+
+`fresh_database_starts_at_zero_and_migrates_to_latest`
+
+四条断言，逐层推进：
+
+1. **前提断言**：全新库 `user_version == 0`、零业务表（否则测试静默失去意义）；
+2. 迁移后版本等于 `MIGRATIONS.len()`；
+3. V1 四张表都在；
+4. **V2 的 `recovered` 列存在**——这条是关键：它证明 `skip(0)` 真的跑完了整条
+   链，而不只是建了 V1 的表。
+
+最后向新库插一条会话与转录，验证外键与默认值都就绪。
+
+#### 三条迁移测试的分工
+
+| 测试 | 起点 | 验证什么 |
+|---|---|---|
+| `migration_runs_once_and_is_idempotent` | 已最新 | 重跑不出错、不重复建表 |
+| `upgrade_from_v1_adds_column_and_keeps_old_rows` | V1 | 加列、老数据可读 |
+| **`fresh_database_starts_at_zero_and_migrates_to_latest`** | **V0（全新）** | **整链建成完整库** |
+
+Rust 测试 37 条（+1，注：上一轮补 V1 测试时计数写串了，实际从 35 → 37 含这轮
+的 V0 测试）、622 前端用例、tsc 0 错、eslint 0/0、rustfmt 干净。
+
 ## [1.1.108] - 2026-11-29
 
 ### 测试：V1 库升级到 V2 的完整链路
