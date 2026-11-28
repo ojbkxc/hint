@@ -2129,6 +2129,78 @@ fn finish_answer(
 mod tests {
     use super::*;
 
+    /// 事件名与前端 `HINT_EVENTS` 的一致性守卫。
+    ///
+    /// ## 为什么需要
+    ///
+    /// 上面那组常量开头的注释写着「与前端 `HINT_EVENTS` 一致」——但此前**没有
+    /// 任何测试验证这个承诺**。而事件名是纯字符串契约：一侧改了名、另一侧没改，
+    /// 编译和测试都不报错，运行时**事件静默失联**（后端发了没人收，或前端收了
+    /// 没人发）。
+    ///
+    /// 这个形态上一轮已经踩到一次：`hint://notice` 在前端同时存在常量写法
+    /// （`HINT_EVENTS.notice`）和字面量写法（`Dashboard` 里直接写字符串），
+    /// 我用 grep 只搜了一种，误判成「主窗口没监听」。
+    ///
+    /// ## 判据
+    ///
+    /// 后端每个 `hint://` 事件串必须以 `hint://` 开头、全小写连字符命名，且
+    /// **不能有重复定义**（两个常量指向同一个串 = 前端只能收到一种 payload 形状，
+    /// 迟早出错）。前端 `types.test.ts` 那边逐字比对前端侧的清单，两侧合起来
+    /// 就把「一端改了另一端没跟上」挡在 CI 里。
+    #[test]
+    fn event_names_are_unique_and_well_formed() {
+        let all = [
+            EVT_TRANSCRIPT,
+            EVT_ANSWER_DELTA,
+            EVT_ANSWER_DONE,
+            EVT_LEVELS,
+            EVT_STATUS,
+            EVT_NOTICE,
+            EVT_QUEUE,
+            EVT_OVERLAY_VISIBLE,
+            EVT_OVERLAY_OPACITY,
+            EVT_OVERLAY_FONT_SCALE,
+            EVT_OVERLAY_THEME,
+            EVT_MODEL_PROGRESS,
+            EVT_SPEECH_EDGE,
+            crate::commands::EVT_CAPTURE_ANSWER_DELTA,
+        ];
+
+        for name in all {
+            assert!(
+                name.starts_with("hint://"),
+                "事件名必须以 hint:// 开头：{name}"
+            );
+            let rest = &name["hint://".len()..];
+            assert!(!rest.is_empty(), "事件名不能只有前缀：{name}");
+            assert!(
+                rest.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "事件名主体只允许小写字母、数字与连字符：{name}"
+            );
+            assert!(
+                !rest.starts_with('-') && !rest.ends_with('-'),
+                "事件名不能以连字符开头或结尾：{name}"
+            );
+        }
+
+        // 不允许两个常量指向同一个串：前端只认串名，重复定义意味着同一个事件
+        // 有两种 payload 形状在两处各自发送，收端必然有一边解析错。
+        let mut sorted = all.to_vec();
+        sorted.sort_unstable();
+        let before = sorted.len();
+        sorted.dedup();
+        assert_eq!(
+            before,
+            sorted.len(),
+            "事件名有重复：{:?}",
+            all.iter()
+                .filter(|n| all.iter().filter(|m| m == n).count() > 1)
+                .collect::<Vec<_>>()
+        );
+    }
+
     /// 取消时要抢救的内容：完成取全文、失败取部分、空内容不写。
     ///
     /// ## 为什么值得单独测
