@@ -206,6 +206,9 @@ export default function Dashboard() {
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
+    // 事件名写死字面量，不用 `overlay/types.ts` 的 `HINT_EVENTS`：那份常量是
+    // 「**浮层**订阅了哪些事件」的唯一事实来源（单测按 `Object.keys().length`
+    // 断言订阅面）。主窗口共用会让那个断言把主窗口的监听也算进去，语义就变了。
     void safeListen<unknown>("hint://notice", (payload) => {
       if (!active || !isRecord(payload)) return;
       const message = pickText(payload, ["message"]);
