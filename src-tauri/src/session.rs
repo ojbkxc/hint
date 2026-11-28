@@ -1958,6 +1958,23 @@ enum AnswerOutcome {
     },
 }
 
+/// 取消时该落库的内容：已完成的全文，或失败时已生成的部分；空内容返回空串。
+///
+/// ## 为什么需要
+///
+/// 用户按「结束面试」或「重新生成」时，正在流式的答案会被取消。原来的实现是
+/// 直接 `return`——**已经生成的那半段答案既不上屏也不落库**，彻底消失。用户
+/// 视角是「答到一半点结束，刚才那段答案没了」。
+///
+/// 抽成纯函数是为了能测：`finish_answer` 需要 `AppHandle` 与数据库，壳层单测
+/// 跑不了，判据写在内联 match 里就永远测不到。
+fn salvage_text(outcome: &AnswerOutcome) -> String {
+    match outcome {
+        AnswerOutcome::Completed(stats) => stats.text.trim().to_string(),
+        AnswerOutcome::Failed { partial, .. } => partial.trim().to_string(),
+    }
+}
+
 fn finish_answer(
     app: &AppHandle,
     shared: &Arc<SessionShared>,
@@ -1966,15 +1983,70 @@ fn finish_answer(
     question_segment_id: Option<i64>,
     model_hint: Option<String>,
 ) {
-    // 已被新一轮或停止会话取代：静默丢弃，避免踩掉正在流的答案。
+    // 已被新一轮或停止会话取代：静默丢弃**提示**，但已生成的内容要留下。
+    //
+    // ## 为什么不能直接 return
+    //
+    // 用户按「结束面试」时正在流式生成，`stop_session` 会把 `cancelled` 置 true，
+    // 走到这里直接返回——**已经生成的那半段答案既不上屏也不落库**，彻底消失。
+    // 用户视角是「答到一半点结束，刚才那段答案没了」。
+    //
+    // 同理，重新生成（Ctrl+Shift+A）时旧流被取消：若旧流已产出部分内容，那部分
+    // 也是用户看到过的，不该因为被取代就丢掉。
+    //
+    // 所以取消路径改成「不提示、但要落库」：内容进会话记录可回溯，浮层保持安静
+    // （不弹任何失败提示，取消不是错误）。
     let still_current = {
         let slot = lock(&shared.answer_cancel);
         slot.as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, cancel))
     };
-    // 取消不是错误：用户主动停止 / 重新生成，不能弹任何失败提示。
-    if !still_current || shared.cancelled.load(Ordering::Acquire) || cancel.load(Ordering::Acquire)
-    {
+    let cancelled = !still_current
+        || shared.cancelled.load(Ordering::Acquire)
+        || cancel.load(Ordering::Acquire);
+    if cancelled {
+        // 只有「已完成的全文」或「失败但已生成的部分」才值得落库；空内容不写。
+        let salvaged = salvage_text(&outcome);
+        if !salvaged.is_empty() {
+            let state = app.state::<AppState>();
+            let store = lock(&state.store);
+            let model = match &outcome {
+                AnswerOutcome::Completed(stats) if !stats.model.trim().is_empty() => {
+                    stats.model.clone()
+                }
+                _ => model_hint.unwrap_or_default(),
+            };
+            let metrics = match &outcome {
+                AnswerOutcome::Completed(stats) => AnswerMetrics {
+                    ttft_ms: Some(stats.ttft_ms as i64),
+                    total_ms: Some(stats.total_ms as i64),
+                    token_in: None,
+                    token_out: None,
+                },
+                // 中断的部分答案没有完整耗时，只记首字（有就记）。
+                AnswerOutcome::Failed { ttft_ms, .. } => AnswerMetrics {
+                    ttft_ms: ttft_ms.map(|v| v as i64),
+                    total_ms: None,
+                    token_in: None,
+                    token_out: None,
+                },
+            };
+            if let Err(error) = store.add_answer(
+                shared.session_id,
+                question_segment_id,
+                &salvaged,
+                &model,
+                metrics,
+            ) {
+                tracing::warn!(%error, "保存中断时的部分答案失败");
+            } else {
+                tracing::info!(
+                    chars = salvaged.chars().count(),
+                    cancelled_by_stop = shared.cancelled.load(Ordering::Acquire),
+                    "已保存中断时生成的部分答案"
+                );
+            }
+        }
         return;
     }
 
@@ -2056,6 +2128,64 @@ fn finish_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 取消时要抢救的内容：完成取全文、失败取部分、空内容不写。
+    ///
+    /// ## 为什么值得单独测
+    ///
+    /// 原来的实现是「取消 → 直接 return」，已经生成的那半段答案既不落库也不上屏。
+    /// 用户按「结束面试」时如果正在流式，那段内容就彻底没了——而界面不会有任何
+    /// 提示（取消不是错误），用户只会觉得答案莫名消失。
+    ///
+    /// 判据写进 `finish_answer` 里就永远测不到（需要 AppHandle 与数据库），
+    /// 所以抽成 `salvage_text` 在这里钉住。
+    #[test]
+    fn salvage_text_keeps_partial_but_drops_empty() {
+        // 完成：取全文（去掉首尾空白）
+        assert_eq!(
+            salvage_text(&AnswerOutcome::Completed(llm::ChatStats {
+                text: "  完整答案  ".to_string(),
+                model: "m".to_string(),
+                ttft_ms: 100,
+                total_ms: 900,
+            })),
+            "完整答案"
+        );
+
+        // 失败但已有部分内容：要抢救
+        assert_eq!(
+            salvage_text(&AnswerOutcome::Failed {
+                message: "网络中断".to_string(),
+                partial: " 答到一半 ".to_string(),
+                ttft_ms: Some(120),
+                retryable: true,
+            }),
+            "答到一半",
+            "失败时已生成的部分必须落库，否则浮层说「已保留」而记录里没有"
+        );
+
+        // 失败且一个字都没生成：不写空记录
+        assert_eq!(
+            salvage_text(&AnswerOutcome::Failed {
+                message: "连不上".to_string(),
+                partial: "   ".to_string(),
+                ttft_ms: None,
+                retryable: true,
+            }),
+            ""
+        );
+
+        // 完成但内容为空（模型返回空白）：同样不写
+        assert_eq!(
+            salvage_text(&AnswerOutcome::Completed(llm::ChatStats {
+                text: "   ".to_string(),
+                model: "m".to_string(),
+                ttft_ms: 50,
+                total_ms: 60,
+            })),
+            ""
+        );
+    }
 
     fn question(text: &str) -> QueuedQuestion {
         QueuedQuestion {
