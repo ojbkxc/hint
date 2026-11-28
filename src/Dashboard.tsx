@@ -143,10 +143,13 @@ export default function Dashboard() {
     };
   }, []);
   const [overlayBusy, setOverlayBusy] = useState(false);
-  const form = useSettingsForm();
   const sessions = useSessions(tab === "review");
   const model = useModelManager();
   const session = useSessionControl();
+  // 会话状态要先拿到再交给设置表单：会话启动时会把 settings 快照进
+  // `shared.settings`，之后改代理/模型对本场不生效——保存成功时要把这件事
+  // 说出来，否则用户会以为「保存没用」。
+  const form = useSettingsForm(session.state === "listening" || session.state === "connecting");
 
   // 配置文件损坏：用 banner 明确告诉用户。
   //

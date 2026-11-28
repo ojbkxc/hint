@@ -238,7 +238,7 @@ describe("useSettingsForm —— save", () => {
     expect(callsTo("save_settings")).toHaveLength(1);
     expect(result.current.apiKey).toBe("");
     expect(result.current.keySaved).toBe(true);
-    expect(result.current.status).toBe("配置已保存");
+    expect(result.current.status).toBe("配置已保存。");
     expect(result.current.busy).toBe(false);
     expect(result.current.action).toBe("");
   });
@@ -254,7 +254,7 @@ describe("useSettingsForm —— save", () => {
 
     expect(callsTo("save_api_key")).toHaveLength(0);
     expect(callsTo("save_settings")).toHaveLength(1);
-    expect(result.current.status).toContain("配置已保存，但当前接口还没有保存 API Key");
+    expect(result.current.status).toContain("配置已保存。但当前接口还没有保存 API Key");
     expect(result.current.keySaved).toBe(false);
   });
 
@@ -803,5 +803,69 @@ describe("useSettingsForm —— 配置文件损坏提示", () => {
     expect(result.current.form.model).toBe("m1");
     expect(result.current.settingsCorrupted).toBe("");
     expect(result.current.loaded).toBe(true);
+  });
+
+  /**
+   * 会话进行中保存配置：提示里必须说明「本场不生效」。
+   *
+   * ## 为什么需要
+   *
+   * `start_session` 会把 settings 快照进 `shared.settings`，之后不再刷新——所以
+   * 会话中改代理/模型/协议只影响**下一次**会话。不说明的话，用户面试中途改代理
+   * 看不到任何效果，只会以为「保存没用」或「程序坏了」。
+   */
+  it("会话进行中保存：提示说明代理/模型对当前这场不生效", async () => {
+    const backend = await import("@tauri-apps/api/core");
+    vi.mocked(backend.invoke).mockImplementation(
+      ((command: string) => {
+        if (command === "get_settings") {
+          return Promise.resolve({
+            provider: "openai",
+            baseUrl: "https://api.deepseek.com/v1",
+            model: "deepseek-chat",
+          });
+        }
+        if (command === "has_api_key") return Promise.resolve(true);
+        return Promise.resolve(null);
+      }) as never,
+    );
+
+    const { result } = renderHook(() => useSettingsForm(true));
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+
+    await act(async () => {
+      await result.current.save();
+    });
+
+    expect(result.current.status).toContain("配置已保存");
+    expect(result.current.status).toContain("不生效");
+    expect(result.current.status).toContain("重新开始面试");
+  });
+
+  it("会话未进行时保存：提示里不出现「不生效」", async () => {
+    const backend = await import("@tauri-apps/api/core");
+    vi.mocked(backend.invoke).mockImplementation(
+      ((command: string) => {
+        if (command === "get_settings") {
+          return Promise.resolve({
+            provider: "openai",
+            baseUrl: "https://api.deepseek.com/v1",
+            model: "deepseek-chat",
+          });
+        }
+        if (command === "has_api_key") return Promise.resolve(true);
+        return Promise.resolve(null);
+      }) as never,
+    );
+
+    const { result } = renderHook(() => useSettingsForm(false));
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+
+    await act(async () => {
+      await result.current.save();
+    });
+
+    expect(result.current.status).toContain("配置已保存");
+    expect(result.current.status).not.toContain("不生效");
   });
 });

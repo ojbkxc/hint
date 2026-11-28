@@ -25,7 +25,13 @@ export type TestConnectionResult = {
  * 设置表单状态与后端读写。
  * 读取失败时退回默认值并给出中文提示，不阻塞页面渲染。
  */
-export function useSettingsForm() {
+/**
+ * @param sessionRunning 会话是否正在进行。会话启动时会把 settings 快照进
+ * `shared.settings`，之后不再刷新——所以**会话中改代理/模型/协议不会影响当前
+ * 会话**，要下次开始面试才生效。保存成功时如果会话在跑，必须把这件事说出来，
+ * 否则用户改了代理看不到效果，只会以为「保存没用」。
+ */
+export function useSettingsForm(sessionRunning = false) {
   const [form, setForm] = useState<Settings>(EMPTY_SETTINGS);
   const [apiKey, setApiKey] = useState("");
   const [keySaved, setKeySaved] = useState(false);
@@ -155,10 +161,15 @@ export function useSettingsForm() {
         return true;
       }
       const present = await hasKeyFor(providerAtStart);
+      // 会话在跑时明确说明「本场不生效」：settings 在 start_session 时已快照，
+      // 改代理/模型/协议只影响下一次会话。不说清楚，用户会以为保存失败。
+      const lateNote = sessionRunning
+        ? "；代理、模型与协议对**正在进行的这场面试**不生效（会话启动时已固定），结束后重新开始面试才用新配置"
+        : "";
       setStatus(
         present
-          ? "配置已保存"
-          : "配置已保存，但当前接口还没有保存 API Key，开始面试会失败。请在上方填入 Key 并点「保存全部配置」。",
+          ? `配置已保存${lateNote}。`
+          : `配置已保存${lateNote}。但当前接口还没有保存 API Key，开始面试会失败。请在上方填入 Key 并点「保存全部配置」。`,
       );
       return true;
     } finally {
