@@ -748,7 +748,7 @@ mod tests {
             overlay_opacity: 0.42,
             overlay_font_scale: 1.75,
             theme: crate::settings::ThemeKind::Dark,
-            proxy_mode: crate::settings::ProxyMode::Manual,
+            proxy_mode: crate::proxy::ProxyMode::Manual,
             proxy_url: "http://127.0.0.1:7890".to_string(),
             // 只有这一项该被迁移改掉
             overlay_content_protected: true,
