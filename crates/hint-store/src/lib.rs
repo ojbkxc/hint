@@ -1143,6 +1143,79 @@ mod tests {
         }
     }
 
+    /// 迁移刚完成时，数据健康摘要必须是干净的。
+    ///
+    /// ## 为什么需要
+    ///
+    /// 上面的 `data_health_counts_orphans_and_unfinished` 建的是**全新内存库**，
+    /// 走的是「V0 → 最新」路径。而真实用户的库多半是**老版本升级上来**的：
+    /// V1 时代的数据经过 `ALTER TABLE` 加列之后，孤儿计数、未结束计数、空会话
+    /// 计数都该与升级前一致——迁移不该制造或掩盖任何一类问题。
+    ///
+    /// 判据：V1 库（2 场会话，其中 1 场已结束、1 场未结束；3 段转录；2 条答案）
+    /// 迁移到最新后，orphan 两项必须为 0、场数与条数原样保留、未结束仍是 1。
+    #[test]
+    fn data_health_stays_clean_after_migrating_from_v1() {
+        let conn = Connection::open_in_memory().expect("内存库");
+        conn.execute_batch(SCHEMA_V1).expect("建 V1 表");
+        conn.execute_batch("PRAGMA user_version = 1;")
+            .expect("标记 V1");
+
+        // V1 形态数据：一场已结束、一场未结束
+        conn.execute(
+            "INSERT INTO sessions (started_at, ended_at, provider_id, model_id) \
+             VALUES (1, 2, 'openai', 'm')",
+            [],
+        )
+        .expect("插已结束会话");
+        conn.execute(
+            "INSERT INTO sessions (started_at, provider_id, model_id) \
+             VALUES (3, 'openai', 'm')",
+            [],
+        )
+        .expect("插未结束会话");
+        for (sid, text) in [(1, "会话1提问"), (1, "会话1回答"), (2, "会话2提问")] {
+            conn.execute(
+                "INSERT INTO segments (session_id, channel, start_ms, end_ms, text, is_echo) \
+                 VALUES (?1, 'system', 0, 900, ?2, 0)",
+                params![sid, text],
+            )
+            .expect("插 V1 段落");
+        }
+        conn.execute(
+            "INSERT INTO answers (session_id, question_segment_id, text, model_id) \
+             VALUES (1, 1, '会话1答案', 'm')",
+            [],
+        )
+        .expect("插 V1 答案 1");
+        conn.execute(
+            "INSERT INTO answers (session_id, question_segment_id, text, model_id) \
+             VALUES (2, 3, '会话2答案', 'm')",
+            [],
+        )
+        .expect("插 V1 答案 2");
+
+        migrate(&conn).expect("V1 → 最新");
+
+        // 迁移后用 Store 包一层，走公开的 data_health（与 --doctor 同一入口）
+        let store = Store::from_connection(conn).expect("包装 Store");
+        let h = store.data_health().expect("data_health");
+
+        assert_eq!(h.sessions, 2, "迁移不该改变会话数");
+        assert_eq!(h.segments, 3, "迁移不该改变转录数");
+        assert_eq!(h.answers, 2, "迁移不该改变答案数");
+        assert_eq!(
+            h.orphan_segments, 0,
+            "迁移不该制造孤儿转录（外键在迁移期间应保持有效）"
+        );
+        assert_eq!(h.orphan_answers, 0, "迁移不该制造孤儿答案");
+        assert_eq!(
+            h.unfinished, 1,
+            "那场未结束的会话迁移后仍应是未结束（迁移不该改写 ended_at）"
+        );
+        assert_eq!(h.empty, 0, "两场会话都有内容，不该被算成空会话");
+    }
+
     /// 数据健康摘要要能数出「结构完好但内容不对」的几类情况。
     ///
     /// `PRAGMA integrity_check` 只查文件结构；孤儿数据、未结束会话、空会话它
