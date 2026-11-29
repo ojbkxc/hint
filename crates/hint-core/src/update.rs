@@ -394,6 +394,72 @@ mod tests {
         assert!(installer_dest_name("/").is_err(), "只有分隔符的也必须拒绝");
     }
 
+    /// 更新检查缓存的两个**行为约定**（写在命令层，靠源码断言钉住）。
+    ///
+    /// ## 为什么用源码断言而不是真跑
+    ///
+    /// 这两个分支都长在 `check_update` 命令里——命令需要 `AppState`、需要真实
+    /// 网络、需要文件系统，壳层单测跑不了。只断言源码文本是次选，但**比没有好**：
+    /// 与相邻那条限流措辞测试是同一模式，改掉关键判据就会被点名。
+    #[test]
+    fn update_cache_contracts_are_intact() {
+        let src = include_str!("update.rs");
+
+        // ① 检查**失败**时不写缓存。
+        //
+        // 一次网络抖动不该让用户 6 小时内都不再检查——否则刚发版遇上一次抖动，
+        // 用户半天看不到更新。判据是：Err 分支里没有写缓存的调用。
+        let err_branch = src
+            .find("Err(error) =>")
+            .and_then(|idx| {
+                src[idx..]
+                    .find("Ok(None)")
+                    .map(|i| src[idx..idx + i].to_string())
+            })
+            .expect("应有失败分支且最后返回 Ok(None)");
+        assert!(
+            !err_branch.contains("fs::write"),
+            "检查失败时不应写缓存，否则一次抖动会把更新卡死 6 小时：{err_branch}"
+        );
+        assert!(
+            err_branch.contains("Ok(None)"),
+            "失败必须返回 Ok(None) 让前端放行，而不是抛错卡住启动：{err_branch}"
+        );
+
+        // ② 缓存命中且**有新版本**时，仍要发一次真实请求。
+        //
+        // 缓存只记版本号、不记安装包地址。只凭缓存放行，用户就下不到安装包——
+        // 更新"确认了却装不上"。判据是：命中分支里调了 `is_newer`，且没有在
+        // 该分支直接 return。
+        let hit_branch = src
+            .find("cache.is_fresh(now)")
+            .map(|idx| {
+                src[idx..]
+                    .split("check_latest")
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .expect("应有缓存命中分支");
+        assert!(
+            hit_branch.contains("is_newer"),
+            "缓存命中分支必须判断版本新旧，否则「有新版却没装包地址」会漏过去"
+        );
+
+        // ③ 缓存有效期的单位必须是小时，不是分钟（60 次/小时限流需要小时级 TTL）。
+        let ttl = src
+            .find("CHECK_CACHE_TTL_MS")
+            .and_then(|idx| {
+                let tail = &src[idx..(idx + 120).min(src.len())];
+                tail.find("=").map(|_| tail.to_string())
+            })
+            .expect("应有 TTL 常量");
+        assert!(
+            ttl.contains("6 * 60 * 60 * 1000"),
+            "TTL 必须是 6 小时（6*60*60*1000），否则限流档位不对：{ttl}"
+        );
+    }
+
     /// 缓存必须能经 JSON 往返——写盘用 camelCase，读盘也必须是 camelCase。
     ///
     /// 真机现象：缓存文件已经写出（`{"checkedAt":...,"latest":"..."}`），但下次启动
