@@ -21,6 +21,52 @@ fix: 浮层几何恢复偏差诊断（临时调试日志）
 
 605 用例、tsc 0 错、eslint 0/0、rustfmt 干净。
 
+## [1.1.114] - 2026-11-29
+
+### 验证：磁盘不足 / 无法写入时的提示质量
+
+#### 真机验证（6/6）
+
+| 项 | 结果 |
+|---|---|
+| `--doctor` 报出磁盘可用空间（216648 MB）| ✓ 与 Python `disk_usage` 实测一致 |
+| `model_status` 可读 | ✓ 三字段：`downloadedBytes` / `phase` / `totalBytes` |
+| **`model_status` 无磁盘字段** | 符合设计——预检只在下载时做，不在每次轮询里算 |
+| 只读目录设置成功（`icacls` 拒写）| ✓ |
+| **`prepare_model` 在只读目录下给明确中文原因** | ✓ |
+| 没有「未知错误」/「命令不存在」类误报 | ✓ |
+
+只读目录下的实际提示：
+
+> 模型下载失败：无法写入模型文件（请检查剩余空间和目录权限）：cannot create
+> D:\tmp\...\sensevoice\models: 拒绝访问。(os error 5)
+
+前半句可操作（查空间/权限），后半句是原始系统错误（便于定位）。**这个组合是对的**：
+纯系统错误用户看不懂，纯中文概括又没法排障。
+
+#### 补的测试（+1，`download/mod.rs` 10 → 11）
+
+`user_message_for_surfaces_diagnosis_and_scrubs_urls`
+
+`user_message_for` 是用户**唯一**会看到的错误文案（`SttError` 的 `Display` 是
+`storage error: …` 这种英文前缀，直接展示等于「未知错误」），而它此前**零覆盖**。
+
+三条判据：
+
+1. **存储类给中文指引**（含「磁盘」或「权限」这类可操作词），且**不得**出现
+   `storage error` 英文前缀；
+2. **`Timeout` 不得报「未知错误」**——那是最没用的提示；
+3. **URL 必须脱敏**：带 `?token=SECRET123` 的地址只剩 `origin`，凭据零残留，
+   但 `https://hf.example.com` 保留（便于定位问题源）。
+
+#### 磁盘预算的既有覆盖（确认无需补）
+
+`disk_budget_allows_enough_and_blocks_short` 与 `disk_budget_boundary_uses_first_install_branch`
+已覆盖：首次安装（固定约 300 MB）vs 续传（剩余 + 64 MB）两条公式、`<` vs `<=` 边界、
+提示数字随实际预算变化（不是写死 300 MB）。
+
+Rust 测试（`download` 11 条，+1）、622 前端用例、tsc 0 错、eslint 0/0、rustfmt 干净。
+
 ## [1.1.113] - 2026-11-29
 
 ### 测试：完整 `.part` 不触网直接转正（续传的终点）

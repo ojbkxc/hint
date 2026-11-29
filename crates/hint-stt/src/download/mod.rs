@@ -1015,6 +1015,67 @@ pub fn user_message_for(error: &SttError) -> String {
 mod tests {
     use super::*;
 
+    /// `user_message_for`：把**已诊断**的原因透给用户，不出现英文枚举前缀。
+    ///
+    /// ## 为什么需要
+    ///
+    /// 这是用户唯一会看到的错误文案（`SttError` 的 `Display` 是 `storage error: …`
+    /// 这种英文前缀，直接展示等于「未知错误」）。此前**零覆盖**，改错一处就会
+    /// 让所有存储类失败退化成看不懂的英文。
+    ///
+    /// 三条判据：
+    /// 1. 存储类给出中文指引（含「磁盘」「权限」这类可操作词），不是英文前缀；
+    /// 2. `Unknown` 之外的原因**不得**报「未知错误」——那是最没用的提示；
+    /// 3. 消息里的 URL 必须脱敏（只剩 origin），不能把带 token 的地址透出去。
+    #[test]
+    fn user_message_for_surfaces_diagnosis_and_scrubs_urls() {
+        // ① 存储类：明确指引，非英文枚举前缀
+        let storage = SttError::storage("cannot create D:\\x\\models: 拒绝访问 (os error 5)");
+        let text = user_message_for(&storage);
+        assert!(
+            text.contains("无法写入模型文件"),
+            "存储类应给中文指引，实际：{text}"
+        );
+        assert!(
+            text.contains("磁盘") || text.contains("权限"),
+            "应提示可操作的排查方向（磁盘/权限），实际：{text}"
+        );
+        assert!(
+            !text.contains("storage error"),
+            "不能把英文枚举前缀直接给用户，实际：{text}"
+        );
+
+        // ② 网络类：不得报「未知错误」
+        let network = SttError::Network {
+            reason: FailureReason::Timeout,
+            message: "timed out".to_string(),
+            status: None,
+        };
+        let text = user_message_for(&network);
+        assert!(
+            !text.contains("未知错误"),
+            "超时不该说「未知错误」，实际：{text}"
+        );
+        assert!(text.contains("超时"), "应点明超时，实际：{text}");
+
+        // ③ URL 脱敏：带 token 的地址只剩 origin + path
+        let leaky = SttError::Network {
+            reason: FailureReason::Http,
+            message: "failed to fetch https://hf.example.com/model?token=SECRET123 please retry"
+                .to_string(),
+            status: Some(500),
+        };
+        let text = user_message_for(&leaky);
+        assert!(
+            !text.contains("SECRET123"),
+            "URL 查询串里的凭据必须被抹掉，实际：{text}"
+        );
+        assert!(
+            text.contains("https://hf.example.com"),
+            "origin 应保留（便于定位），实际：{text}"
+        );
+    }
+
     /// 完整且哈希正确的 `.part`：**不触网**直接转正。
     ///
     /// ## 为什么需要（与相邻那条互补）
