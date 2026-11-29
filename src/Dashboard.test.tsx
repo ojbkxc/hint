@@ -905,4 +905,59 @@ describe("Dashboard —— 准备状态条", () => {
 
     expect(screen.queryByText(/开始面试前还差/)).not.toBeInTheDocument();
   });
+
+/**
+ * 热键 / 托盘切换浮层后，主窗口按钮文案必须跟着刷新。
+ *
+ * ## 为什么需要
+ *
+ * 两条切换入口（Ctrl+Shift+H / 托盘菜单）**不经过前端**——它们在 Rust 侧
+ * 直接 show/hide 浮层窗口。不发 `hint://overlay-visible` 事件的话，按钮文案
+ * 会停在旧状态（真机实测过：浮层已隐藏，按钮还写「隐藏浮层」，再点一下等于
+ * 去隐藏一个已经隐藏的窗口）。
+ *
+ * 后端在 `persist_overlay_visible` 里发事件，这里钉住前端这条腿：收到
+ * `hint://overlay-visible`（payload 直接是布尔，不是对象）→ 按钮文案切换。
+ */
+describe("Dashboard —— 热键/托盘切换浮层后按钮文案同步", () => {
+  it("overlay-visible 事件（布尔载荷）切换「显示/隐藏浮层」文案", async () => {
+    backend.routes.set("get_settings", () => ({ provider: "openai", baseUrl: "https://x/v1", model: "m" }));
+    backend.routes.set("has_api_key", () => true);
+    backend.routes.set("config_corruption_notice", () => "");
+    backend.routes.set("store_degraded_notice", () => false);
+    backend.routes.set("model_status", () => ({ phase: "unprepared", downloadedBytes: 0, totalBytes: 1 }));
+    backend.routes.set("list_devices", () => ({ inputs: [], outputs: [] }));
+    backend.routes.set("overlay_is_visible", () => true);
+    await mount();
+
+    // 初始：浮层可见 → 按钮写「隐藏浮层」
+    expect(screen.getByRole("button", { name: /隐藏浮层/ })).toBeInTheDocument();
+
+    // 热键/托盘把浮层切到隐藏：后端发 overlay-visible(false)
+    emit("hint://overlay-visible", false);
+    expect(screen.getByRole("button", { name: /显示浮层/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /隐藏浮层/ })).not.toBeInTheDocument();
+
+    // 再切回来：文案跟着回来
+    emit("hint://overlay-visible", true);
+    expect(screen.getByRole("button", { name: /隐藏浮层/ })).toBeInTheDocument();
+  });
+
+  it("非布尔载荷不刷新文案（防误判）", async () => {
+    backend.routes.set("get_settings", () => ({ provider: "openai", baseUrl: "https://x/v1", model: "m" }));
+    backend.routes.set("has_api_key", () => true);
+    backend.routes.set("config_corruption_notice", () => "");
+    backend.routes.set("store_degraded_notice", () => false);
+    backend.routes.set("model_status", () => ({ phase: "unprepared", downloadedBytes: 0, totalBytes: 1 }));
+    backend.routes.set("list_devices", () => ({ inputs: [], outputs: [] }));
+    backend.routes.set("overlay_is_visible", () => true);
+    await mount();
+    expect(screen.getByRole("button", { name: /隐藏浮层/ })).toBeInTheDocument();
+
+    // 对象载荷（旧格式/误发）不应翻转文案
+    emit("hint://overlay-visible", { visible: false });
+    expect(screen.getByRole("button", { name: /隐藏浮层/ })).toBeInTheDocument();
+  });
+});
+
 });
