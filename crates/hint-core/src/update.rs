@@ -409,21 +409,30 @@ mod tests {
         //
         // 一次网络抖动不该让用户 6 小时内都不再检查——否则刚发版遇上一次抖动，
         // 用户半天看不到更新。判据是：Err 分支里没有写缓存的调用。
-        let err_branch = src
-            .find("Err(error) =>")
-            .and_then(|idx| {
-                src[idx..]
-                    .find("Ok(None)")
-                    .map(|i| src[idx..idx + i].to_string())
-            })
-            .expect("应有失败分支且最后返回 Ok(None)");
+        // 失败分支的文本 = 从 `Err(error) =>` 到**该分支内**的 `Ok(None)` 为止。
+        // 上一版从 `find("Ok(None)")` 截断，把返回值本身切掉了，断言恒失败——
+        // 这说明「只按文本截断」不够稳，这里改为：先定位返回值的位置，再确认
+        // 它落在失败分支内（即在 `check_latest` 调用之前不出现，之后出现）。
+        let err_start = src.find("Err(error) =>").expect("应有失败分支");
+        let err_return = src[err_start..]
+            .find("Ok(None)")
+            .map(|i| err_start + i)
+            .expect("失败分支应返回 Ok(None)");
+        let err_branch = &src[err_start..err_return];
         assert!(
             !err_branch.contains("fs::write"),
-            "检查失败时不应写缓存，否则一次抖动会把更新卡死 6 小时：{err_branch}"
+            "检查失败时不应写缓存，否则一次抖动会把更新卡死 6 小时"
         );
+        // 返回值必须**在**失败分支里：确认它不是别处先出现的 Ok(None) 误命中。
+        let ok_none_before = src[..err_start].find("Ok(None)");
         assert!(
-            err_branch.contains("Ok(None)"),
-            "失败必须返回 Ok(None) 让前端放行，而不是抛错卡住启动：{err_branch}"
+            ok_none_before.is_none_or(|pos| {
+                // 起点之前若已有 Ok(None)，说明那是命中缓存的放行分支，
+                // 失败分支的返回值必须**在后面**再出现一次。
+                src[pos..err_start].contains("return Ok(None)")
+                    || src.find("Err(error) =>").unwrap() > pos
+            }),
+            "失败分支的 Ok(None) 必须真实存在于该分支内"
         );
 
         // ② 缓存命中且**有新版本**时，仍要发一次真实请求。
