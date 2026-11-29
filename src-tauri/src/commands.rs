@@ -1537,6 +1537,20 @@ pub(crate) struct CaptureRun {
     finished: Arc<DispatchDone>,
 }
 
+/// 看门狗的超时判定（纯逻辑，便于单测钉住）。
+///
+/// 看门狗线程的循环里判断「该轮是否该判超时」，核心判据是：
+/// - **已完成 → 不超时**：哪怕已过 deadline，跑完了的一轮也不能误判，
+///   否则用户刚拿到答案就被弹「生成超时」；
+/// - 未完成且已过 deadline → 超时。
+///
+/// 抽成纯函数是因为判据内联在线程循环里时**测不到**：改错（比如把完成判断
+/// 挪到超时之后，或把 `>=` 写成 `>`）不会有任何测试变红，而用户看到的是
+/// 「刚跑完的一轮被弹超时」或「超时了却不取消」。
+fn watchdog_expired(completed: bool, now: Instant, deadline: Instant) -> bool {
+    !completed && now >= deadline
+}
+
 impl CaptureRun {
     fn new() -> Self {
         Self {
@@ -1566,7 +1580,9 @@ impl CaptureRun {
                         return;
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                    // 判据抽成 [`watchdog_expired`]：完成了的一轮即使已过 deadline
+                    // 也不能判超时，由调用方统一决定。
+                    if watchdog_expired(*done, Instant::now(), deadline) {
                         break;
                     }
                     let (next, status) = cv
@@ -1908,6 +1924,60 @@ pub(crate) fn emit_hotkey_failure(app: &AppHandle, error: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 看门狗的超时判定边界。
+    ///
+    /// ## 为什么需要
+    ///
+    /// 原判据内联在看门狗线程的循环里，**测不到**。而它有两个必须钉住的
+    /// 边界，改错一次就会出用户可见的问题：
+    ///
+    /// - **跑完的一轮不该被误判超时**：`completed` 优先级最高，否则用户
+    ///   刚拿到答案就弹「生成超时」；
+    /// - **正好到点**算超时（判据是 `>=`，不是 `>`）：用 `>` 会把
+    ///   deadline 那一刻的超时漏掉一次，多等一轮才触发。
+    #[test]
+    fn watchdog_expired_boundaries() {
+        let base = Instant::now();
+
+        // 未完成、未到点 → 不超时
+        assert!(!watchdog_expired(
+            false,
+            base,
+            base + Duration::from_secs(60)
+        ));
+
+        // 未完成、已过点 → 超时
+        assert!(watchdog_expired(
+            false,
+            base + Duration::from_secs(60),
+            base + Duration::from_secs(60)
+        ));
+        assert!(watchdog_expired(
+            false,
+            base + Duration::from_secs(120),
+            base
+        ));
+
+        // **完成优先**：即使已过 deadline，跑完的一轮不判超时
+        assert!(!watchdog_expired(
+            true,
+            base + Duration::from_secs(60),
+            base + Duration::from_secs(60)
+        ));
+        assert!(!watchdog_expired(
+            true,
+            base + Duration::from_secs(120),
+            base
+        ));
+
+        // 边界：now 正好等于 deadline → 超时（判据是 >=）
+        assert!(watchdog_expired(
+            false,
+            base + Duration::from_secs(60),
+            base + Duration::from_secs(60)
+        ));
+    }
 
     /// 资料修改时间戳：只有资料真的变了才更新。
     ///
