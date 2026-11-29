@@ -135,6 +135,18 @@ describe("Overlay —— Esc 隐藏浮层", () => {
     });
   });
 
+  it("非 Esc 按键（方向键/字母/回车）不触发隐藏", async () => {
+    await mount();
+    // 方向键、字母、回车都不该隐藏浮层——用户按方向键滚动内容、
+    // 按回车作答时，浮层必须原地不动。
+    for (const key of ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "a", "Enter"]) {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key }));
+      });
+    }
+    expect(callsTo("hide_overlay")).toHaveLength(0);
+  });
+
   it("Esc 重复按键（event.repeat）只发一次命令", async () => {
     await mount();
     await act(async () => {
