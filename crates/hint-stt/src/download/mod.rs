@@ -1054,14 +1054,16 @@ mod tests {
         let destination = layout.file_path(file.target);
         let cancel = AtomicBool::new(false);
 
-        let mut reported: Vec<u64> = Vec::new();
+        // `transfer` 收的是 `Fn`（不是 `FnMut`）：闭包里不能 `push`。
+        // 用 `Cell` 记录最后一次进度——只要一个值，语义也正好。
+        let reported: std::cell::Cell<Option<u64>> = std::cell::Cell::new(None);
         let result = transfer(
             &part,
             &destination,
             &file,
             "https://example.invalid/x",
             "test",
-            &|done, _, _| reported.push(done),
+            &|done, _, _| reported.set(Some(done)),
             &cancel,
             None,
         )
@@ -1079,7 +1081,7 @@ mod tests {
             "转正后的内容必须与 .part 逐字节一致"
         );
         assert_eq!(
-            reported.last().copied(),
+            reported.get(),
             Some(file.bytes),
             "进度应报「已完成全部字节」，前端才不会停在 0%"
         );
