@@ -438,21 +438,20 @@ mod tests {
         // ② 缓存命中且**有新版本**时，仍要发一次真实请求。
         //
         // 缓存只记版本号、不记安装包地址。只凭缓存放行，用户就下不到安装包——
-        // 更新"确认了却装不上"。判据是：命中分支里调了 `is_newer`，且没有在
-        // 该分支直接 return。
-        let hit_branch = src
-            .find("cache.is_fresh(now)")
-            .map(|idx| {
-                src[idx..]
-                    .split("check_latest")
-                    .next()
-                    .unwrap_or("")
-                    .to_string()
-            })
-            .expect("应有缓存命中分支");
+        // 更新"确认了却装不上"。判据：从缓存命中的条件，到发起真实请求
+        // （`check_latest`）之间，必须调用过 `is_newer` 判断版本新旧。
+        //
+        // 上一版按 `split("check_latest")` 截断，把 `is_newer` 调用切在了范围外
+        // 导致恒失败——文本截断的边界必须先想清楚，否则测的是「空字符串」。
+        let fresh_idx = src.find("cache.is_fresh(now)").expect("应有缓存命中条件");
+        let call_idx = src[fresh_idx..]
+            .find("check_latest")
+            .map(|i| fresh_idx + i)
+            .expect("命中分支之后应有真实请求");
+        let hit_region = &src[fresh_idx..call_idx];
         assert!(
-            hit_branch.contains("is_newer"),
-            "缓存命中分支必须判断版本新旧，否则「有新版却没装包地址」会漏过去"
+            hit_region.contains("is_newer"),
+            "缓存命中到真实请求之间必须判断版本新旧，否则「有新版却没装包地址」会漏过去"
         );
 
         // ③ 缓存有效期的单位必须是小时，不是分钟（60 次/小时限流需要小时级 TTL）。
