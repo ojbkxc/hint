@@ -1015,6 +1015,78 @@ pub fn user_message_for(error: &SttError) -> String {
 mod tests {
     use super::*;
 
+    /// 完整且哈希正确的 `.part`：**不触网**直接转正。
+    ///
+    /// ## 为什么需要（与相邻那条互补）
+    ///
+    /// 上面那条只覆盖「哈希不对 → 删掉重来」。反过来「哈希对 → 直接转正」
+    /// 此前**零覆盖**，而它正是**续传的终点**：用户下到 100% 时进程被杀、
+    /// 或下载完但重命名失败，`.part` 已经是完整文件 —— 下次用户点「下载模型」，
+    /// 如果这里走错，241 MB 会白下第二遍。
+    ///
+    /// 判据用 `https://example.invalid/x` 这个不可解析的域：只要实现**真的**
+    /// 发请求就会 fail 成 Err，于是「返回 Ok(true)」本身就是「零网络」的证据。
+    #[test]
+    fn complete_part_with_good_hash_is_promoted_without_network() {
+        let root = std::env::temp_dir().join(format!("hint-stt-goodpart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let layout = manifest::Layout::new(&root);
+        layout.ensure_dirs().unwrap();
+
+        let payload = b"pretend this is the real model payload";
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let digest = assets::encode_sha256(&hasher.finalize().into());
+        // `RemoteFile` 的字段是 `&'static str`（真实清单全是编译期字面量）。
+        // 这里给测试进程 leak 一份：一次性、进程退出即回收，换来与真实形态
+        // 完全一致的构造方式（不为了测试去改生产结构体的类型）。
+        let digest: &'static str = Box::leak(digest.into_boxed_str());
+        let file = RemoteFile {
+            name: "fake.onnx",
+            target: "models/fake.onnx",
+            bytes: payload.len() as u64,
+            sha256: digest,
+            repo: "r",
+            revision: "v",
+        };
+        let part = layout.part_path(&file);
+        fs::write(&part, payload).unwrap();
+        let destination = layout.file_path(file.target);
+        let cancel = AtomicBool::new(false);
+
+        let mut reported: Vec<u64> = Vec::new();
+        let result = transfer(
+            &part,
+            &destination,
+            &file,
+            "https://example.invalid/x",
+            "test",
+            &|done, _, _| reported.push(done),
+            &cancel,
+            None,
+        )
+        .expect("complete part with good hash must not error");
+
+        assert!(result, "哈希正确时应返回「已就绪」");
+        assert!(!part.exists(), "转正后 .part 应消失");
+        assert!(
+            destination.exists(),
+            "目标文件应就位（否则 ModelManager 找不到模型、用户被迫重下）"
+        );
+        assert_eq!(
+            fs::read(&destination).unwrap(),
+            payload,
+            "转正后的内容必须与 .part 逐字节一致"
+        );
+        assert_eq!(
+            reported.last().copied(),
+            Some(file.bytes),
+            "进度应报「已完成全部字节」，前端才不会停在 0%"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn complete_part_with_bad_hash_is_discarded_without_network() {
         // `.part` 大小已等于清单字节数、但内容不对：transfer 应重算哈希、
