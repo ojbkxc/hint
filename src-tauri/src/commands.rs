@@ -1979,6 +1979,35 @@ mod tests {
         ));
     }
 
+    /// 看门狗启动后本轮**收尾**（置完成标志 + 唤醒），不得误判超时。
+    ///
+    /// ## 为什么需要
+    ///
+    /// `arm_watchdog` 的循环里，收到唤醒会先读完成标志：收尾了就直接退出。
+    /// 这条「先唤醒、后收尾」的顺序如果写反（先判超时再看完成标志），
+    /// 用户刚跑完的一轮会被弹「生成超时」——比超时本身更糟，因为它答都拿到了。
+    ///
+    /// 用很短的超时（100ms）做真实线程验证：启动看门狗 → 立刻 `finish()` →
+    /// 等它收尾 → 确认 `timed_out` 没被置位。
+    #[test]
+    fn watchdog_finished_run_is_not_flagged_as_timeout() {
+        let run = Arc::new(CaptureRun::new());
+        run.arm_watchdog(Duration::from_millis(100));
+        run.finish();
+
+        // 给看门狗线程留出唤醒并退出的时间；多等一点，避免慢机上竞态误判。
+        std::thread::sleep(Duration::from_millis(300));
+
+        assert!(
+            !run.timed_out.load(Ordering::Acquire),
+            "已完成的看门狗轮次不应被置超时标志"
+        );
+        assert!(
+            !run.cancel.load(Ordering::Acquire),
+            "超时未发生时不应连带置取消标志"
+        );
+    }
+
     /// 资料修改时间戳：只有资料真的变了才更新。
     ///
     /// ## 两个必须守住的后果
