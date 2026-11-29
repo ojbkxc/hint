@@ -2240,6 +2240,56 @@ mod tests {
         assert_eq!(detail.answers.len(), 0);
     }
 
+    /// 写入后**不优雅关闭**（模拟进程被强杀），重新打开仍要完好。
+    ///
+    /// ## 为什么需要
+    ///
+    /// 用户直接关窗口时进程是**强杀**的：不走任何清理、不 join 后台线程、不
+    /// checkpoint WAL。真机验证过 4 轮强杀数据库均完好，但**判据没有测试钉住**——
+    /// 一旦将来改动 `Store::open` 的 PRAGMA 配置（比如把 WAL 换成 journal，
+    /// 或 `synchronous` 从 NORMAL 改成 OFF），强杀场景可能悄悄开始丢数据，
+    /// 而现有的「正常关闭」测试照样全绿。
+    ///
+    /// ## 怎么模拟强杀
+    ///
+    /// 用 `mem::forget` 丢掉 `Store`，跳过 Drop——Drop 里没有显式清理，但**不
+    /// 保证** SQLite 的 WAL 会 checkpoint。真正的强杀是「没有机会做任何收尾」，
+    /// 所以这里只要求：重新打开后 `integrity_check` 仍是 ok、数据仍在。
+    #[test]
+    fn data_survives_unclean_close_like_process_kill() {
+        let path = std::env::temp_dir().join(format!(
+            "hint-store-kill-test-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        {
+            let store = Store::open(&path).expect("打开文件库");
+            let session = store.create_session("openai", "m", None).expect("创建会话");
+            store
+                .add_segment(session, CHANNEL_SYSTEM, 0, 100, "强杀前写入", false, false)
+                .expect("写入段落");
+            // 不 drop、不 checkpoint：模拟进程被强杀，没有收尾机会。
+            std::mem::forget(store);
+        }
+        // 重新打开：连接会读取 WAL 并 checkpoint。
+        let store = Store::open(&path).expect("强杀后重新打开");
+        let integrity: String = store
+            .conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("完整性检查");
+        assert_eq!(integrity, "ok", "强杀后数据库不应损坏");
+
+        let sessions = store.list_sessions(100).expect("会话列表");
+        assert_eq!(sessions.len(), 1, "强杀前写入的会话应仍在");
+        let detail = store.session_detail(sessions[0].session.id).expect("详情");
+        assert_eq!(
+            detail.segments.len(),
+            1,
+            "强杀前写入的段落应仍在（WAL 未 checkpoint 也要能读回）"
+        );
+        assert_eq!(detail.segments[0].text, "强杀前写入");
+    }
+
     #[test]
     fn data_persists_across_reopen() {
         let path = std::env::temp_dir().join(format!(

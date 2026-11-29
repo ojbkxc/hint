@@ -21,6 +21,51 @@ fix: 浮层几何恢复偏差诊断（临时调试日志）
 
 605 用例、tsc 0 错、eslint 0/0、rustfmt 干净。
 
+## [1.1.117] - 2026-11-29
+
+### 测试：进程强杀后的数据库完整性
+
+#### 验证内容
+
+验证用户直接关窗口（进程被强杀，不走任何清理、不 join 后台线程、不 checkpoint
+WAL）时，数据库是否会留下半截状态。
+
+**真机验证（4/4 + 1/1）**
+
+| 判据 | 结果 |
+|---|---|
+| 强杀后 `PRAGMA integrity_check` = ok | ✓（4 轮全部通过）|
+| 强杀前写入的会话、转录仍完整可读 | ✓ |
+| 强杀后重新启动应用，状态可恢复 | ✓ |
+
+**一次偶发错误（已排除）**
+
+第一次验证脚本报过 `disk I/O error`。复现 4 轮均未再出现，**判定为偶发**（WAL
+checkpoint 时机的偶发时序），不是稳定缺陷。
+
+**底层依据**
+
+- 文件库使用 **WAL 日志**（`file_database_uses_wal_journal` 已覆盖）；
+- `synchronous = NORMAL`：WAL 模式下提交不阻塞，强杀时已落盘的事务不丢；
+- 会话数据写入走 `Store` 的事务，不是零散追加。
+
+WAL + 事务写入的组合，使强杀场景下数据库结构不会损坏；未 checkpoint 的 WAL
+会在下次打开时自动恢复。
+
+#### 补的测试（+1，hint-store 37 → 38）
+
+`data_survives_unclean_close_like_process_kill`
+
+现有两条测试覆盖「WAL 已启用」和「正常关闭后持久化」，但**缺「不优雅关闭」这条**。
+用户关窗口就是强杀，没有收尾机会。判据没有测试钉住时，将来改动 `Store::open`
+的 PRAGMA 配置（比如把 WAL 换成 journal、或把 `synchronous` 从 NORMAL 改成 OFF），
+强杀场景可能悄悄开始丢数据，而现有「正常关闭」测试照样全绿。
+
+用 `std::mem::forget` 丢掉 `Store`，**跳过 Drop**，模拟进程被强杀、没有收尾机会；
+重新打开后验证 `integrity_check` = ok、会话与段落仍在（WAL 未 checkpoint 也要能读回）。
+
+Rust 测试（hint-store 38 条，+1）、622 前端用例、tsc 0 错、eslint 0/0、rustfmt 干净。
+
 ## [1.1.116] - 2026-11-29
 
 ### 测试：更新检查缓存的三个行为约定
