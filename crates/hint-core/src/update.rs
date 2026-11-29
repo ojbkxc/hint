@@ -108,6 +108,36 @@ fn pick_installer(release: &Release) -> Option<&Asset> {
         .find(|asset| asset.name.ends_with("_x64-setup.exe"))
 }
 
+/// 把 GitHub 资产名收敛成一个**安全的目标文件名**。
+///
+/// ## 为什么需要
+///
+/// `installer_name` 来自 GitHub Releases 的 asset 名，属于**外部输入**。
+/// 旧实现把整串直接 `dir.join()`：一个带 `../` 或绝对路径的资产名就能把安装包
+/// 写到临时目录**之外**（路径穿越），或替换掉任意路径上的同名文件。
+///
+/// ## 判据
+///
+/// 只取路径的**末段**：
+/// - `"hint_1.2.0_x64-setup.exe"` → 原样；
+/// - `"../evil.exe"` → `"evil.exe"`（穿越被剥掉）；
+/// - `"/abs/path/x.exe"` → `"x.exe"`（绝对路径被剥成末段）；
+/// - 没有末段（空串、纯分隔符、`"."`/`".."`）→ 报错，拒绝下载。
+///
+/// 抽成纯函数是为了能被单测钉住：内联在命令层时，「穿越被剥掉」这条判据
+/// 没有测试，改错（比如改用 `strip_prefix` 只剥一次）不会让任何测试变红，
+/// 而用户拿到的是把安装包写错位置的静默失败。
+pub fn installer_dest_name(installer_name: &str) -> Result<String, String> {
+    let last = std::path::Path::new(installer_name)
+        .file_name()
+        .ok_or_else(|| "安装包文件名无效".to_string())?;
+    let name = last.to_string_lossy().into_owned();
+    if name.is_empty() {
+        return Err("安装包文件名无效".to_string());
+    }
+    Ok(name)
+}
+
 /// 清理临时目录里上一次留下的安装包。
 ///
 /// ## 为什么需要
@@ -307,6 +337,62 @@ pub async fn download_installer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 安装包目标文件名的校验：穿越被剥掉、绝对路径被剥成末段、空名被拒绝。
+    ///
+    /// ## 为什么需要
+    ///
+    /// 资产名是**外部输入**。旧实现把整串直接 `dir.join()`——一个 `../` 开头的
+    /// 资产名能把安装包写到临时目录之外，或覆盖任意路径上的同名文件。
+    ///
+    /// 这条判据此前内联在命令层、**零测试**：改错（比如用 `strip_prefix` 只剥一次，
+    /// `../..` 这种多段穿越就漏了）不会有任何测试变红，而用户拿到的是安装包写错
+    /// 位置的**静默失败**。
+    #[test]
+    fn installer_dest_name_strips_traversal_and_rejects_empty() {
+        // 正常名：原样保留
+        assert_eq!(
+            installer_dest_name("hint_1.2.0_x64-setup.exe").unwrap(),
+            "hint_1.2.0_x64-setup.exe"
+        );
+
+        // 相对穿越：只剩末段
+        assert_eq!(
+            installer_dest_name("../evil.exe").unwrap(),
+            "evil.exe",
+            "../ 必须被剥掉，否则安装包会写到临时目录之外"
+        );
+
+        // **多段穿越**：只剥一次是不够的
+        assert_eq!(
+            installer_dest_name("../../../etc/passwd").unwrap(),
+            "passwd",
+            "多段穿越必须全部剥掉，只 strip_prefix 一次会漏"
+        );
+
+        // 绝对路径：剥成末段，不会从根写
+        assert_eq!(
+            installer_dest_name("/abs/path/x.exe").unwrap(),
+            "x.exe",
+            "绝对路径必须被剥成末段"
+        );
+
+        // Windows 风格分隔符同样要剥（资产名理论上用正斜杠，但用户机器上
+        // 会经过各种工具处理，不能假设只有一种分隔符）
+        assert_eq!(
+            installer_dest_name("C:\\Windows\\evil.exe").unwrap(),
+            "evil.exe",
+            "Windows 路径分隔符也要剥掉"
+        );
+
+        // 空名 / 无末段：拒绝下载，而不是写出空文件
+        assert!(
+            installer_dest_name("").is_err(),
+            "空资产名必须拒绝，不能写出空路径"
+        );
+        assert!(installer_dest_name("..").is_err(), "只有 .. 的也必须拒绝");
+        assert!(installer_dest_name("/").is_err(), "只有分隔符的也必须拒绝");
+    }
 
     /// 缓存必须能经 JSON 往返——写盘用 camelCase，读盘也必须是 camelCase。
     ///

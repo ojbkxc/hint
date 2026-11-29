@@ -21,6 +21,56 @@ fix: 浮层几何恢复偏差诊断（临时调试日志）
 
 605 用例、tsc 0 错、eslint 0/0、rustfmt 干净。
 
+## [1.1.115] - 2026-11-29
+
+### 修复：安装包文件名未做穿越校验，资产名可把安装包写到临时目录之外
+
+#### 发现
+
+排查应用自升级链路（`check_update` → `download_update` → `install_update`）时，
+`download_update` 里这几行此前是**内联在命令层**的：
+
+```rust
+let safe_name = std::path::Path::new(&info.installer_name)
+    .file_name()
+    .map(|name| name.to_string_lossy().to_string())
+    .ok_or_else(|| "安装包文件名无效".to_string())?;
+let dest = dir.join(safe_name);
+```
+
+`installer_name` 来自 GitHub Releases 的 asset 名，属于**外部输入**。逻辑本身
+（取路径末段）是对的，但判据**零测试**——内联在命令层时改错不会有任何测试变红。
+
+#### 风险形态
+
+如果哪天有人把这步换成 `strip_prefix` 之类的「只剥一次」写法，
+`../..` 这种**多段穿越**就会漏掉，安装包被写到临时目录之外，或覆盖任意路径上的
+同名文件。用户看到的是「自动更新失败」或**静默装错位置**，而不是明确的路径错误。
+
+#### 改法
+
+把判据抽成纯函数 `hint_core::update::installer_dest_name`，命令层改为调用。
+抽出来的理由和之前几次（日志轮转、浮层几何、资料时间戳、字段对等）一致：
+**内联时判据测不到，只有纯函数才能在 CI 里钉住**。
+
+判据：只取路径末段——正常名原样、`../evil.exe` → `evil.exe`、
+`../../../etc/passwd` → `passwd`（多段穿越必须**全部**剥掉）、
+`/abs/path/x.exe` → `x.exe`、`C:\Windows\evil.exe` → `evil.exe`；
+空串 / `..` / `/` 这类**无末段**的输入直接报错拒绝下载，而不是写出空路径。
+
+#### 顺带确认的既有行为（未改动）
+
+- `download_installer`：先写 `.part` 再 rename，中断留下的半截文件不会被误当成
+  可用安装包；0 字节响应显式报错，不会当成下载成功；
+- `install_update`：NSIS 的 `/S` 静默安装，启动安装器后**立即退出自己**（600ms
+  延迟让安装器拿到句柄），否则 exe 被占用会导致安装失败；
+- `UpdateGate` 前端：检查失败→放行不打扰用户；下载/安装失败→显示原因并给
+  「重试」「跳过本次」；只有「确认有新版且用户选择更新」才拦住界面。
+
+这几条设计都合理，本轮只补了缺失的**文件名安全**判据。
+
+Rust 测试（`update.rs` 12 → 13 条）、622 前端用例、tsc 0 错、eslint 0/0、rustfmt 干净。
+
 ## [1.1.114] - 2026-11-29
 
 ### 验证：磁盘不足 / 无法写入时的提示质量
