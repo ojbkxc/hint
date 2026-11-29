@@ -724,6 +724,71 @@ mod tests {
         assert_eq!(migrated.schema_version, SCHEMA_VERSION);
     }
 
+    /// 迁移只动目标字段：用户填的资料、接口配置、界面偏好必须原样保留。
+    ///
+    /// ## 为什么需要
+    ///
+    /// 上面的 `migrate_disables_content_protection_from_old_config` 只断言了
+    /// 「内容保护变成 false」和版本号，用的是 `..Default::default()` 构造——
+    /// 其他字段全是默认值，**看不出迁移有没有误伤**。
+    ///
+    /// 而迁移最容易犯的错正是误伤：改一个字段时顺手把整个结构体重建（丢掉用户
+    /// 填的简历）、或某个 `#[serde(default)]` 字段被当成「需要修正」而重置。
+    /// 用户视角是「升级后我的简历没了」。
+    #[test]
+    fn migration_preserves_every_other_field() {
+        let old = Settings {
+            provider: crate::settings::ProviderKind::Anthropic,
+            base_url: "https://example.test/v1".to_string(),
+            model: "claude-x".to_string(),
+            resume: "我的完整简历".to_string(),
+            projects: "我的项目资料".to_string(),
+            mic_device: "mic-abc".to_string(),
+            output_device: "spk-xyz".to_string(),
+            overlay_opacity: 0.42,
+            overlay_font_scale: 1.75,
+            theme: crate::settings::ThemeKind::Dark,
+            proxy_mode: crate::settings::ProxyMode::Manual,
+            proxy_url: "http://127.0.0.1:7890".to_string(),
+            // 只有这一项该被迁移改掉
+            overlay_content_protected: true,
+            schema_version: 0,
+            ..Default::default()
+        };
+        let before = old.clone();
+        let migrated = old.migrate();
+
+        // 目标字段：被关掉
+        assert!(
+            !migrated.overlay_content_protected,
+            "迁移必须关掉老配置里被写成 true 的内容保护"
+        );
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+
+        // 其余字段：逐个比对，一个都不许变
+        assert_eq!(migrated.provider, before.provider, "协议不能被迁移改掉");
+        assert_eq!(migrated.base_url, before.base_url, "Base URL 不能变");
+        assert_eq!(migrated.model, before.model, "模型名不能变");
+        assert_eq!(migrated.resume, before.resume, "简历内容不能丢");
+        assert_eq!(migrated.projects, before.projects, "项目资料不能丢");
+        assert_eq!(migrated.mic_device, before.mic_device, "麦克风选择不能变");
+        assert_eq!(
+            migrated.output_device, before.output_device,
+            "输出设备不能变"
+        );
+        assert_eq!(
+            migrated.overlay_opacity, before.overlay_opacity,
+            "不透明度不能变"
+        );
+        assert_eq!(
+            migrated.overlay_font_scale, before.overlay_font_scale,
+            "字号缩放不能变"
+        );
+        assert_eq!(migrated.theme, before.theme, "主题不能变");
+        assert_eq!(migrated.proxy_mode, before.proxy_mode, "代理模式不能变");
+        assert_eq!(migrated.proxy_url, before.proxy_url, "代理地址不能变");
+    }
+
     /// 已经是当前版本的不再迁移：用户手动开启内容保护后不能被强行关掉。
     #[test]
     fn migrate_leaves_current_version_untouched() {

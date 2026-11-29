@@ -21,6 +21,57 @@ fix: 浮层几何恢复偏差诊断（临时调试日志）
 
 605 用例、tsc 0 错、eslint 0/0、rustfmt 干净。
 
+## [1.1.111] - 2026-11-29
+
+### 测试：配置文件的跨版本迁移
+
+#### 真机验证（10/10）
+
+造一份 `schema_version = 0` 的老配置（带 1.0.26 写进磁盘的
+`overlayContentProtected: true`），塞进完整用户数据，让应用启动：
+
+| 判据 | 结果 |
+|---|---|
+| 迁移把内容保护改成 `false` | ✓ |
+| 简历内容保留 | ✓ |
+| 项目资料保留 | ✓ |
+| IPC 读到内容保护 `false` | ✓ |
+| IPC 读到 `schemaVersion = 1` | ✓ |
+| **保存一次后不回退成 `true`** | ✓ |
+| 新改的 `theme` 已保存 | ✓ |
+| **重启后仍是 `false`**、`schemaVersion` 仍是 1 | ✓ |
+
+迁移的背景：1.0.26 把 `overlay_content_protected` 默认写成 `true` 并随首次保存
+落盘；1.1.0 改回 `false` 后，**老用户的配置里仍存着 `true`**——启动时浮层在共享
+屏幕里变黑块（比被看到内容更尴尬）。迁移就是把这一项强制改回 `false`。
+
+#### 补的测试（+1，`settings.rs` 23 → 24）
+
+`migration_preserves_every_other_field`
+
+现有的 `migrate_disables_content_protection_from_old_config` 只断言了「内容保护
+变成 false」和版本号，且用 `..Default::default()` 构造——**其他字段全是默认值，
+看不出迁移有没有误伤**。
+
+而迁移最容易犯的错正是误伤：改一个字段时顺手重建整个结构体（丢掉用户填的简历），
+或某个 `#[serde(default)]` 字段被当成「需要修正」而重置。用户视角是「升级后我的
+简历没了」。
+
+新测试填满 12 个用户字段（协议、Base URL、模型、简历、项目资料、麦克风、输出
+设备、不透明度、字号、主题、代理模式、代理地址），迁移后**逐个比对**，一个都不
+许变；同时断言目标字段确实被关掉、版本号推进。
+
+#### 三条配置迁移测试的分工
+
+| 测试 | 验证什么 |
+|---|---|
+| `default_settings_are_already_current` | 新配置不该被迁移 |
+| `migrate_disables_content_protection_from_old_config` | 老配置的 `true` 必须关掉 |
+| `migrate_leaves_current_version_untouched` | 用户手动开的不许被顶掉 |
+| **`migration_preserves_every_other_field`** | **迁移不误伤其他字段** |
+
+Rust 测试（`settings.rs` 24 条，+1）、622 前端用例、tsc 0 错、eslint 0/0、rustfmt 干净。
+
 ## [1.1.110] - 2026-11-29
 
 ### 测试：迁移后的数据健康
