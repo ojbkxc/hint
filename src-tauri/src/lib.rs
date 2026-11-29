@@ -1156,6 +1156,95 @@ fn handle_pressed_shortcut(app: &tauri::AppHandle, shortcut: Shortcut) {
 mod tests {
     use super::*;
 
+    /// 旧 `voice/sensevoice` 的模型要搬到 `hint-models/sensevoice`。
+    ///
+    /// ## 为什么需要
+    ///
+    /// 这个迁移发生在每次启动（`model_root` → `migrate_legacy_voice_dir`），
+    /// 但此前**零测试**。而它直接决定用户升级后要不要**重下 241 MB 模型**：
+    ///
+    /// - 搬错目录名（搬到 `new_root/voice` 而不是 `new_root/sensevoice`）→
+    ///   `ModelManager` 找不到模型 → 重新下载；
+    /// - 覆盖了已有模型 → 用户的模型文件被旧版替换；
+    /// - 迁移失败却没保留旧位置 → 模型彻底丢失。
+    ///
+    /// 三个分支各自一条测试。
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("hint-model-migrate-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    #[test]
+    fn legacy_voice_model_is_moved_to_new_root() {
+        let root = temp_root("move");
+        let legacy = root.join("app_data").join("voice");
+        let legacy_model = legacy.join("sensevoice");
+        std::fs::create_dir_all(&legacy_model).expect("建旧模型目录");
+        std::fs::write(legacy_model.join("model.onnx"), b"fake").expect("写模型文件");
+        let new_root = root.join("hint-models");
+
+        let moved = migrate_legacy_voice_dir(&legacy, &new_root).expect("迁移");
+
+        assert!(moved.is_some(), "旧位置有模型时应发生迁移");
+        let target = new_root.join("sensevoice");
+        assert!(target.is_dir(), "模型应落在 new_root/sensevoice");
+        assert!(
+            target.join("model.onnx").is_file(),
+            "模型文件应一并搬过去（否则等于丢了）"
+        );
+        assert!(
+            !legacy_model.exists(),
+            "旧目录应被移走（rename 语义），否则下次启动会再判一次"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 新位置已有模型时**不覆盖**：用户可能已经在新位置下过新版本。
+    #[test]
+    fn existing_new_model_is_not_overwritten() {
+        let root = temp_root("keep-new");
+        let legacy = root.join("app_data").join("voice");
+        let legacy_model = legacy.join("sensevoice");
+        std::fs::create_dir_all(&legacy_model).expect("建旧模型目录");
+        std::fs::write(legacy_model.join("model.onnx"), b"OLD").expect("写旧模型");
+        let new_root = root.join("hint-models");
+        let new_model = new_root.join("sensevoice");
+        std::fs::create_dir_all(&new_model).expect("建新模型目录");
+        std::fs::write(new_model.join("model.onnx"), b"NEW").expect("写新模型");
+
+        let moved = migrate_legacy_voice_dir(&legacy, &new_root).expect("迁移");
+
+        assert!(moved.is_none(), "新位置已有模型时不该迁移");
+        let content = std::fs::read(new_model.join("model.onnx")).expect("读新模型");
+        assert_eq!(content, b"NEW", "新位置的模型不能被旧版覆盖");
+        assert!(legacy_model.is_dir(), "旧位置应保持原样（不删用户数据）");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 旧位置只是空壳（`voice` 存在但没有 `sensevoice`）时不迁移、也不建新目录。
+    #[test]
+    fn bare_legacy_dir_does_not_migrate() {
+        let root = temp_root("bare");
+        let legacy = root.join("app_data").join("voice");
+        std::fs::create_dir_all(&legacy).expect("建空壳 voice");
+        let new_root = root.join("hint-models");
+
+        let moved = migrate_legacy_voice_dir(&legacy, &new_root).expect("迁移");
+
+        assert!(moved.is_none(), "没有 sensevoice 子目录时不该迁移");
+        assert!(
+            !new_root.join("sensevoice").exists(),
+            "没东西可搬时不该凭空建新模型目录"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 1080p（工作区 1920×1040、任务栏 40px、100% 缩放）：
     /// 高度 = 1040/3 = 346，宽度 = 1920/3 = 640（落在 420–900 之间），
     /// 水平居中 x = (1920-640)/2 = 640，垂直贴工作区上沿 y = 0。
