@@ -204,7 +204,10 @@ const STRUCTURAL_WORDS: &[&str] = &[
 ];
 
 /// 是否为问题结构词（该词的任何二元组片段都不应独立构成相关性）。
-fn is_structural(word: &str) -> bool {
+///
+/// `pub(crate)`：QA 检索的结构词过滤兜底复用本判据（见 `qa_index`），避免两边
+/// 各维护一套结构词表而漂移。
+pub(crate) fn is_structural(word: &str) -> bool {
     STRUCTURAL_WORDS.iter().any(|stop| stop == &word)
 }
 
@@ -436,6 +439,14 @@ fn inverse_document_frequency(
 /// 常规做法，能匹配「自动化」「性能」这类词，也不会因为整句匹配而漏掉。
 /// 英文/数字按非字母数字切分后整词保留。
 pub fn tokenize(text: &str) -> Vec<String> {
+    tokenize_core(text)
+}
+
+/// 核心分词：中文二元组 + 英文整词，去重保序。**不含**停用/降权/复合术语处理。
+///
+/// [`tokenize`]（profile 用）与 [`tokenize_weighted`]（QA 用）都基于本函数，
+/// 保证两边分词基础一致、不漂移。profile 的检索行为由 [`tokenize`] 保证不变。
+fn tokenize_core(text: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut ascii_run = String::new();
     let mut cjk: Vec<char> = Vec::new();
@@ -483,6 +494,265 @@ pub fn tokenize(text: &str) -> Vec<String> {
 /// 是否 CJK 统一表意文字（覆盖常用汉字区）。
 fn is_cjk(ch: char) -> bool {
     matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
+// ---------------------------------------------------------------------------
+// 分词升级：停用 / 降权 / 复合术语（QA 检索用，与 profile 共享分词核心）
+// ---------------------------------------------------------------------------
+
+/// 带权重的检索词。QA 检索的查询与索引都基于本结构。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    /// 词面：中文二元组 / 英文整词 / 复合术语。
+    pub text: String,
+    /// 权重：降权词 0.3、普通词 1.0、复合术语 2.0（停用词不产出）。
+    pub weight: f32,
+}
+
+/// 停用二元组：纯语法/功能词，出现在问题里不代表在问具体内容，分词时直接丢弃。
+///
+/// 与 [`STRUCTURAL_WORDS`] 同源思路，面向 QA 问题句式扩展（「怎么压测」的「怎么」、
+/// 「如何保证」的「如何」等）。这些词跨题目固定、无主题信号，留着只会制造误命中。
+const STOP_WORDS: &[&str] = &[
+    "什么",
+    "怎么",
+    "怎样",
+    "怎么样",
+    "如何",
+    "介绍",
+    "讲讲",
+    "说说",
+    "一下",
+    "你的",
+    "你们",
+    "我们",
+    "觉得",
+    "认为",
+    "看看",
+    "了解",
+    "简单",
+    "具体",
+    "大概",
+    "一般",
+    "平时",
+    "之前",
+    "以前",
+    "最近",
+    "现在",
+    "做过",
+    "有什么",
+    "为什么",
+    "是否",
+    "能否",
+    "可以",
+    "需要",
+    "应该",
+    "进行",
+    "使用",
+    "通过",
+    "采用",
+    "关于",
+    "对于",
+    "由于",
+    "因此",
+    "所以",
+    "但是",
+    "不过",
+    "然后",
+    "之后",
+    "以及",
+    "或者",
+    "还有",
+    "也是",
+    "都是",
+    "就有",
+    "还能",
+    "一样",
+    "一些",
+    "一点",
+    "一直",
+    "哪些",
+    "主要",
+    "核心",
+    "分别",
+    "原理",
+    "概念",
+    "定义",
+    "意义",
+    "基本",
+];
+
+/// 降权二元组：泛化主题词，出现频率高、区分度低，保留但权重降到 0.3。
+///
+/// IDF（1/df）已能压低高频词，但这类词在 QA 语料里几乎每题都出现，连 IDF 都压
+/// 不平，故在分词层再降一档，让「接口」「JMeter」这类真正的主题词浮上来。
+const DOWNWEIGHT_WORDS: &[&str] = &[
+    "测试", "流程", "内容", "方法", "区别", "问题", "方面", "情况", "目的", "要求", "标准", "相关",
+    "不同", "包括", "包含", "分为", "常用", "常见", "作用", "用途", "特点", "优势", "劣势", "因素",
+    "条件", "步骤", "过程", "基本", "原理", "概念", "定义", "意义",
+];
+
+/// 复合术语：多字技术术语，作为整体匹配并给 2.0 权重加成。
+///
+/// 二元组切分会把「三次握手」拆成「三次/次握/握手」，其中「次握」是噪声；整体
+/// 匹配让术语一次命中、权重更高，避免被拆散的噪声稀释信号。匹配在小写文本上做，
+/// 中英文术语都覆盖。
+const COMPOUND_TERMS: &[&str] = &[
+    "三次握手",
+    "四次挥手",
+    "幂等性",
+    "负载均衡",
+    "持续集成",
+    "持续交付",
+    "持续部署",
+    "自动化测试",
+    "接口测试",
+    "性能测试",
+    "压力测试",
+    "回归测试",
+    "冒烟测试",
+    "单元测试",
+    "集成测试",
+    "系统测试",
+    "验收测试",
+    "白盒测试",
+    "黑盒测试",
+    "灰盒测试",
+    "静态测试",
+    "动态测试",
+    "测试用例",
+    "测试计划",
+    "测试报告",
+    "测试方案",
+    "测试策略",
+    "测试环境",
+    "测试数据",
+    "测试工具",
+    "测试框架",
+    "边界值",
+    "等价类",
+    "判定表",
+    "状态迁移",
+    "数据驱动",
+    "关键字驱动",
+    "页面对象",
+    "显式等待",
+    "隐式等待",
+    "分布式压测",
+    "分布式事务",
+    "分布式锁",
+    "读写分离",
+    "主从复制",
+    "分库分表",
+    "数据脱敏",
+    "数据加密",
+    "敏感信息",
+    "越权",
+    "鉴权",
+    "认证",
+    "授权",
+    "消息队列",
+    "线程池",
+    "连接池",
+    "内存泄漏",
+    "内存溢出",
+    "面向对象",
+    "浅拷贝",
+    "深拷贝",
+    "装饰器",
+    "迭代器",
+    "生成器",
+    "上下文管理器",
+    "灰度发布",
+    "蓝绿部署",
+    "金丝雀发布",
+    "滚动发布",
+    "服务网格",
+    "注册中心",
+    "配置中心",
+    "微服务",
+    "云原生",
+    "容器化",
+    "虚拟化",
+    "代码审查",
+    "静态扫描",
+    "模糊测试",
+    "渗透测试",
+    "漏洞扫描",
+    "代码审计",
+    "依赖扫描",
+    "接口关联",
+    "参数化",
+    "断言",
+    "提取器",
+];
+
+/// 复合术语的权重加成。
+const COMPOUND_WEIGHT: f32 = 2.0;
+
+/// 降权词的权重。
+const DOWNWEIGHT: f32 = 0.3;
+
+/// **虚词首字**：以这些字开头的二元组几乎都是跨词边界的噪声（如「的基」= 的+基），
+/// 从不构成内容词首字，直接丢弃。
+///
+/// 为什么需要：二元组切分不认词边界，「量子计算的基本原理」会产出「的基」这种
+/// 噪声，它若在语料里碰巧出现（如「接口测试的基本流程」也有「的基」）就会造成
+/// 无关问题误命中。这些字是纯语法功能词，不会作为技术术语的首字，丢弃是安全的。
+const FUNCTION_LEAD_CHARS: &[char] = &[
+    '的', '了', '着', '是', '在', '和', '与', '或', '而', '但', '则', '就', '都', '也', '还', '又',
+    '把', '被', '让', '给', '对', '从', '向', '到', '之', '其', '为', '以', '于', '并', '且', '因',
+];
+
+/// 是否为虚词首字（该字开头的二元组应丢弃）。
+fn is_function_lead(ch: char) -> bool {
+    FUNCTION_LEAD_CHARS.contains(&ch)
+}
+
+/// QA 检索用的加权分词：在 [`tokenize_core`] 基础上叠加停用 / 降权 / 复合术语。
+///
+/// - 停用词直接丢弃；
+/// - 降权词保留、权重 0.3；
+/// - 普通二元组 / 英文整词权重 1.0；
+/// - 文本里出现的复合术语额外作为整体词加入、权重 2.0。
+///
+/// 与 profile 的 [`tokenize`] 共用 [`tokenize_core`]，分词基础一致、不漂移；
+/// profile 检索不经过本函数，行为保持不变。
+pub fn tokenize_weighted(text: &str) -> Vec<Token> {
+    let base = tokenize_core(text);
+    let lower = text.to_lowercase();
+
+    let mut out: Vec<Token> = Vec::new();
+    // 基础二元组 / 整词：停用丢弃、虚词首字丢弃、降权、普通。
+    for word in base {
+        if STOP_WORDS.contains(&word.as_str()) {
+            continue;
+        }
+        // 二元组以虚词首字开头（跨词边界噪声，如「的基」）→ 丢弃。
+        // 英文整词长度 ≥2、首字符是 ASCII，不会命中本判断，安全。
+        if word.chars().count() == 2
+            && let Some(first) = word.chars().next()
+            && is_function_lead(first)
+        {
+            continue;
+        }
+        let weight = if DOWNWEIGHT_WORDS.contains(&word.as_str()) {
+            DOWNWEIGHT
+        } else {
+            1.0
+        };
+        out.push(Token { text: word, weight });
+    }
+    // 复合术语：整体匹配（与二元组不重叠——复合词 ≥3 字，二元组 2 字）。
+    for term in COMPOUND_TERMS {
+        if lower.contains(&term.to_lowercase()) {
+            out.push(Token {
+                text: term.to_string(),
+                weight: COMPOUND_WEIGHT,
+            });
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -847,6 +1117,57 @@ mod tests {
     fn tokenize_empty_and_punctuation_only() {
         assert!(tokenize("").is_empty());
         assert!(tokenize("，。！？").is_empty());
+    }
+
+    /// tokenizer 升级差分回归：pin 住 `tokenize` 的输出。
+    ///
+    /// 升级把 `tokenize` 重构为 `tokenize_core` 的薄包装（逻辑零改动），并新增
+    /// QA 用的 `tokenize_weighted`。本测试钉死 profile 侧 `tokenize` 的既有输出，
+    /// 任何后续改动若扰动 profile 分词（进而扰动 `Profile::retrieve`）都会在这里
+    /// 被抓住——**profile 检索行为默认保持**。
+    #[test]
+    fn tokenize_output_is_pinned_for_profile_parity() {
+        // 中文二元组 + 英文整词，去重保序，停用/降权/复合术语**不**影响本函数。
+        assert_eq!(tokenize("自动化测试"), vec!["自动", "动化", "化测", "测试"]);
+        assert_eq!(
+            tokenize("用 Playwright 做 UI 自动化"),
+            vec!["playwright", "ui", "自动", "动化"]
+        );
+        // 结构词仍保留在 tokenize 输出里（profile 靠 is_structural 判命中，不靠丢弃）。
+        assert!(tokenize("做过区块链项目吗").contains(&"项目".to_string()));
+        // 纯标点/空串。
+        assert!(tokenize("。。。？！").is_empty());
+        assert!(tokenize("").is_empty());
+    }
+
+    /// profile 检索差分：升级后 `Profile::retrieve` 对典型问题的命中不变。
+    ///
+    /// 与 `profile_retrieve_preview` 走同一路径（都调 `Profile::retrieve`）。这里
+    /// 钉住几条代表性问题的命中事实下标，作为 tokenizer 升级前后的行为差分基线。
+    #[test]
+    fn profile_retrieve_parity_after_tokenizer_upgrade() {
+        let profile = sample();
+
+        // 自动化问题命中 P1（广发银行自动化平台）。
+        let r = profile.retrieve("你们自动化是怎么做的？");
+        assert_eq!(
+            r.matched_indices,
+            vec![2],
+            "自动化问题应命中 P1，实际 {:?}",
+            r.matched_indices
+        );
+
+        // 性能问题命中 P2。
+        let r = profile.retrieve("做过性能测试吗？");
+        assert_eq!(r.matched_indices, vec![3], "性能问题应命中 P2");
+
+        // 离职问题命中 Q1。
+        let r = profile.retrieve("为什么离职？");
+        assert_eq!(r.matched_indices, vec![5], "离职问题应命中 Q1");
+
+        // 纯结构词问题 0 命中（答非所问防线）。
+        let r = profile.retrieve("做过区块链项目吗");
+        assert!(r.matched.is_empty(), "结构词问题应 0 命中");
     }
 
     #[test]

@@ -187,9 +187,18 @@ function sectionOf(container: HTMLElement, id: string): HTMLElement {
   return node as HTMLElement;
 }
 
-/** 七个 section 的可见集合：只有 hidden=false 的那一个算可见。 */
+/** 八个 section 的可见集合：只有 hidden=false 的那一个算可见。 */
 function visibleSections(container: HTMLElement): string[] {
-  const ids = ["model", "voice", "session", "devices", "profile", "behavior", "save"];
+  const ids = [
+    "model",
+    "voice",
+    "session",
+    "devices",
+    "profile",
+    "qa",
+    "behavior",
+    "save",
+  ];
   return ids.filter((id) => !sectionOf(container, id).hidden);
 }
 
@@ -236,7 +245,7 @@ describe("Dashboard —— 骨架态", () => {
 });
 
 describe("Dashboard —— rail 结构与分组", () => {
-  it("4 个分组标题按顺序出现，7 个条目分组归属正确", async () => {
+  it("4 个分组标题按顺序出现，8 个条目分组归属正确", async () => {
     const { container } = await mount();
     const titles = Array.from(
       container.querySelectorAll(".settings-rail-title"),
@@ -252,6 +261,7 @@ describe("Dashboard —— rail 结构与分组", () => {
       "面试会话",
       "设备",
       "简历与项目资料",
+      "面试题库",
       "回答行为",
       "保存与日志",
     ]);
@@ -414,7 +424,7 @@ describe("Dashboard —— rail 切换与 hidden 语义", () => {
     ).toBe("语音模型");
   });
 
-  it("七个条目逐个切换：每次恰好一个 section 可见且 id 对应", async () => {
+  it("八个条目逐个切换：每次恰好一个 section 可见且 id 对应", async () => {
     const user = userEvent.setup();
     const { container } = await mount();
 
@@ -423,6 +433,7 @@ describe("Dashboard —— rail 切换与 hidden 语义", () => {
       ["面试会话", "session"],
       ["设备", "devices"],
       ["简历与项目资料", "profile"],
+      ["面试题库", "qa"],
       ["回答行为", "behavior"],
       ["保存与日志", "save"],
       ["模型接口", "model"],
@@ -957,6 +968,20 @@ describe("Dashboard —— 热键/托盘切换浮层后按钮文案同步", () =
     // 对象载荷（旧格式/误发）不应翻转文案
     emit("hint://overlay-visible", { visible: false });
     expect(screen.getByRole("button", { name: /隐藏浮层/ })).toBeInTheDocument();
+  });
+});
+
+describe("Dashboard —— 保存与日志：版本与检查更新", () => {
+  it("「保存与日志」区块挂载 VersionCard：版本展示与检查更新入口都在", async () => {
+    const { container } = await mount();
+    fireEvent.click(railItem("保存与日志"));
+
+    const section = sectionOf(container, "save");
+    // VersionCard 是该区块的第一个 settings-block：版本 kv 与「检查更新」按钮都在。
+    const card = section.querySelector("section.settings-block");
+    expect(card).not.toBeNull();
+    expect(card?.querySelector(".settings-kv-key")?.textContent).toBe("版本");
+    expect(screen.getByRole("button", { name: "检查更新" })).toBeInTheDocument();
   });
 });
 

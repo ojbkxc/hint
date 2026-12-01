@@ -349,6 +349,54 @@ pub async fn check_update(
     }
 }
 
+/// 设置页手动检查更新：查询核心与 [`check_update`] 完全同源，但**错误如实返回前端**，
+/// 且每次都真实请求、不读 6 小时缓存。
+///
+/// ## 为什么不直接复用 `check_update`
+///
+/// `check_update` 挂在启动路径上：所有失败都折成 `Ok(None)`（网络不通不能让用户打不开
+/// 软件），还命中 6 小时缓存。设置页的手动检查要区分「检查中 / 无更新 / 有新版本 /
+/// 检查失败」四态——`None` 无法区分「已是最新」与「检查失败」。所以这里**复用同一个
+/// `hint_core::check_latest`**（`UpdateInfo` / `is_newer` / 缓存格式全部同源，不重写），
+/// 只改错误语义：失败返回 `Err(message)`，由设置页展示失败态与原因（core 对 403/429
+/// 的文案已说明是限流且稍后恢复）。
+///
+/// ## 为什么不走缓存
+///
+/// 用户点「检查更新」就是想知道**现在**有没有新版：6 小时前的缓存可能刚好掩盖刚发版的
+/// 事实，返回「无更新」是误导。缓存的作用是保护启动路径的限流预算（GitHub 匿名接口
+/// 每小时 60 次），手动检查是低频动作，真实请求更诚实。成功时仍写入同一份
+/// `update-check.json`，让手动检查与启动检查共享限流预算。
+#[tauri::command]
+pub async fn check_update_now(
+    state: State<'_, AppState>,
+) -> Result<Option<hint_core::UpdateInfo>, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    match hint_core::check_latest(current, None).await {
+        Ok(info) => {
+            // 与 `check_update` 写同一份缓存：手动检查成功后，后续启动可跳过网络。
+            // 写缓存失败只警告——缓存是限流优化，不是正确性依赖。
+            let latest = info
+                .as_ref()
+                .map(|update| update.version.clone())
+                .unwrap_or_else(|| current.to_string());
+            let cache = hint_core::UpdateCheckCache {
+                checked_at: chrono::Utc::now().timestamp_millis(),
+                latest,
+            };
+            let cache_path = state.settings_path.with_file_name("update-check.json");
+            if let Ok(text) = serde_json::to_vec(&cache)
+                && let Err(error) = std::fs::write(&cache_path, text)
+            {
+                tracing::warn!(%error, "写入更新检查缓存失败（不影响使用）");
+            }
+            Ok(info)
+        }
+        // 错误原样上抛：设置页要让用户看到「检查失败」与原因，不能折成「无更新」。
+        Err(error) => Err(error),
+    }
+}
+
 /// 下载安装包到本地，返回落盘路径。配合 check_update 使用。
 #[tauri::command]
 pub async fn download_update(info: hint_core::UpdateInfo) -> Result<String, String> {
@@ -574,6 +622,173 @@ pub async fn organize_profile(
         sources,
         facts,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 面试题库（QA 库）：导入 / 保存 / 检索预览
+// ---------------------------------------------------------------------------
+//
+// 与档案（profile）同构的管理入口，但**没有 LLM 环节**：解析是确定性规则
+// （见 `hint_core::qa_index`），零成本、无编造风险。导入只解析不落盘，前端展示
+// 切块数后调保存；保存写入 qa_index 文件并记录源文件指纹（新鲜度判据，对齐
+// `Profile::is_stale_against` 思路）；预览与 `system_prompt_for` 用同一套
+// 检索参数，预览与实际发送不可能不一致。
+
+/// 导入面试题文档：确定性解析成 QA 库。
+///
+/// 与 `organize_profile` 同思路：**只解析、返回给前端，不落盘**。前端展示切块数
+/// （一问一答 ×N + 检查清单 + 整理原则），用户确认后调 `qa_library_save` 写入。
+/// 解析出 0 块视为文档格式不对（面试题文档应是「编号问题行 + 答案段落」形态），
+/// 直接报错而不是存一个空库。
+///
+/// 读文件走壳层 `import::document_text`（UTF-16 BOM / GBK 回退），中文 Windows
+/// 上的老 txt 不会因编码解析成空。
+#[tauri::command]
+pub fn qa_library_import(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<hint_core::qa_index::QaLibraryImport, String> {
+    let path_buf = std::path::PathBuf::from(path.trim());
+    if !path_buf.exists() {
+        return Err(format!("文件不存在：{}", path.trim()));
+    }
+    let doc_id = path_buf
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("qa-doc")
+        .to_string();
+    let source_file = path_buf
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let text = crate::import::document_text(&path_buf.to_string_lossy())
+        .map_err(|error| format!("读取面试题文件失败：{error}"))?;
+    let library = hint_core::qa_index::parse_qa_document(&text, &doc_id, &source_file);
+    if library.is_empty() {
+        return Err(
+            "这份文件里没有解析出任何问答块：面试题文档应是「编号问题行 + 答案段落」的格式。"
+                .to_string(),
+        );
+    }
+
+    // 已有 qa_index 文件时，对比它与本次源文件是否过期（指纹判据）。
+    let settings = Settings::load(&state.settings_path);
+    let previous_stale = if settings.qa_library_path.trim().is_empty() {
+        None
+    } else {
+        hint_core::qa_index::existing_is_stale(
+            std::path::Path::new(settings.qa_library_path.trim()),
+            &path_buf,
+        )
+    };
+
+    let summary = hint_core::qa_index::qa_library_summary(&library, &path_buf.to_string_lossy());
+    tracing::info!(
+        chunks = summary.chunk_count,
+        qa_pairs = summary.qa_pair_count,
+        "面试题库导入解析完成（未落盘）"
+    );
+    Ok(hint_core::qa_index::QaLibraryImport {
+        summary,
+        library,
+        previous_stale,
+    })
+}
+
+/// 保存 QA 库：把前端持有的库写入 qa_index 文件（附源文件指纹），并把解析出的
+/// 文件路径回写进配置。
+///
+/// 写入路径：配置里 `qaLibraryPath` 非空则沿用，否则用配置文件同目录的
+/// `qa_index.json`。**路径必须回写进配置**——不回写的话装配侧（`system_prompt_for`
+/// 按配置路径找文件）找不到库，用户会看到「保存成功了但没生效」。
+#[tauri::command]
+pub fn qa_library_save(
+    state: State<'_, AppState>,
+    library: hint_core::qa_index::QaLibrary,
+    source_path: String,
+) -> Result<hint_core::qa_index::QaLibrarySaved, String> {
+    if library.is_empty() {
+        return Err("QA 库为空：请先重新导入面试题文件。".to_string());
+    }
+    let settings = Settings::load(&state.settings_path);
+    let path = if !settings.qa_library_path.trim().is_empty() {
+        std::path::PathBuf::from(settings.qa_library_path.trim())
+    } else {
+        state
+            .settings_path
+            .parent()
+            .map(|dir| dir.join("qa_index.json"))
+            .unwrap_or_else(|| state.settings_path.with_extension("qa_index.json"))
+    };
+    let source = std::path::PathBuf::from(source_path.trim());
+    let built_at = chrono::Utc::now().timestamp_millis();
+    hint_core::qa_index::save_qa_index(&library, &path, Some(&source), built_at).map_err(
+        |error| {
+            format!(
+                "写入 QA 库文件失败：{error}。请检查目标目录是否可写：{}",
+                path.display()
+            )
+        },
+    )?;
+    tracing::info!(
+        path = %path.display(),
+        chunks = library.chunks.len(),
+        "QA 库已保存"
+    );
+
+    // 回写路径进配置：只改这一个字段，其余字段从磁盘原样带上（与 save_settings
+    // 的「磁盘为真相」思路一致，不碰用户填的其他设置）。
+    let mut settings = settings;
+    settings.qa_library_path = path.to_string_lossy().to_string();
+    settings
+        .save(&state.settings_path)
+        .map_err(|error| format!("QA 库文件已写入，但把路径回写进配置失败：{error}"))?;
+
+    let summary = hint_core::qa_index::qa_library_summary(&library, &source_path);
+    Ok(hint_core::qa_index::QaLibrarySaved {
+        summary,
+        path: path.to_string_lossy().to_string(),
+    })
+}
+
+/// QA 检索预览：某个问题会注入哪几块。
+///
+/// 与 `profile_retrieve_preview` 同思路：优先用前端持有的库（用户刚导入还没保存
+/// 时，读磁盘会看到旧库），没传则读 qa_index 文件。检索参数（预算 / top-k /
+/// 最小分阈值）全部取自配置，与 `system_prompt_for` 装配时**完全相同**，
+/// 预览与实际发送不可能不一致。
+#[tauri::command]
+pub fn qa_retrieve_preview(
+    library: Option<hint_core::qa_index::QaLibrary>,
+    state: State<'_, AppState>,
+    question: String,
+) -> Result<hint_core::qa_index::QaRetrieval, String> {
+    let settings = Settings::load(&state.settings_path);
+    let library = match library.filter(|lib| !lib.is_empty()) {
+        Some(library) => library,
+        None => {
+            let path = settings.qa_library_path.trim();
+            if path.is_empty() {
+                return Err(
+                    "还没有导入面试题库：先在「面试题库」里导入一份面试题文档。".to_string()
+                );
+            }
+            hint_core::qa_index::load_qa_index(std::path::Path::new(path))
+                .map(|file| file.library)
+                .map_err(|error| format!("读取 QA 库文件失败：{error}"))?
+        }
+    };
+    if library.is_empty() {
+        return Err("QA 库为空：请先重新导入面试题文件。".to_string());
+    }
+    let index = hint_core::qa_index::build_keyword_index(library);
+    Ok(index.retrieve_with_min_score(
+        &question,
+        settings.qa_matched_budget,
+        settings.qa_top_k,
+        settings.qa_min_score,
+    ))
 }
 
 /// 拉取接口可用的模型列表（设置页下拉选择用）。

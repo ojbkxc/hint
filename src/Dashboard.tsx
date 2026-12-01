@@ -4,6 +4,7 @@ import DevicesCard from "./settings/DevicesCard";
 import ModelCard from "./settings/ModelCard";
 import ModelDownloadCard from "./settings/ModelDownloadCard";
 import ProfileCard from "./settings/ProfileCard";
+import QaLibraryCard from "./settings/QaLibraryCard";
 import SessionCard, { SESSION_STATE_LABEL } from "./settings/SessionCard";
 import { useModelManager } from "./settings/useModelManager";
 import { useSessionControl } from "./settings/useSessionControl";
@@ -12,6 +13,7 @@ import { formatBytes, percentOf } from "./settings/modelTypes";
 import { deriveStatusTone, statusToneClass } from "./settings/statusTone";
 import { normalizeOpacity, type Settings } from "./settings/types";
 import SessionReview from "./sessions/SessionReview";
+import VersionCard from "./settings/VersionCard";
 import { useSessions } from "./sessions/useSessions";
 import { isRecord, pickText } from "./lib/data";
 import { safeInvoke, safeListen } from "./lib/tauri";
@@ -26,6 +28,7 @@ type SectionId =
   | "session"
   | "devices"
   | "profile"
+  | "qa"
   | "behavior"
   | "save";
 
@@ -50,7 +53,11 @@ const RAIL_GROUPS: Array<{
   { title: "会话", items: [{ id: "session", glyph: "会" }, { id: "devices", glyph: "设" }] },
   {
     title: "资料与行为",
-    items: [{ id: "profile", glyph: "简" }, { id: "behavior", glyph: "行" }],
+    items: [
+      { id: "profile", glyph: "简" },
+      { id: "qa", glyph: "题" },
+      { id: "behavior", glyph: "行" },
+    ],
   },
   { title: "其他", items: [{ id: "save", glyph: "存" }] },
 ];
@@ -61,6 +68,7 @@ const SECTION_LABEL: Record<SectionId, string> = {
   session: "面试会话",
   devices: "设备",
   profile: "简历与项目资料",
+  qa: "面试题库",
   behavior: "回答行为",
   save: "保存与日志",
 };
@@ -85,26 +93,6 @@ export default function Dashboard() {
   // 浮层可见性与切换中标志：徽章按钮据此显示「显示浮层 / 隐藏浮层」。
   // 初值 true 与 tauri.conf.json 的 overlay.visible 一致（1.0.10 起默认显示）。
   const [overlayVisible, setOverlayVisible] = useState(true);
-  /**
-   * 当前运行版本号。
-   *
-   * 从后端读而不是读 `package.json`：安装版运行时前端产物是打包进 exe 的，
-   * 读 package.json 拿到的是构建时那份，而真正该显示的是**正在跑的二进制**
-   * 版本。两者在正常流程下一致，但用户装了旧版时只有后端知道。
-   */
-  const [appVersion, setAppVersion] = useState("");
-  useEffect(() => {
-    let active = true;
-    void (async () => {
-      const result = await safeInvoke<string>("app_version");
-      if (!active || !result.ok) return;
-      if (typeof result.data === "string") setAppVersion(result.data);
-    })();
-    return () => {
-      active = false;
-    };
-  }, []);
-
   // 按钮状态要跟浮层的**真实**可见性一致。
   //
   // 不能靠 `useState(true)` 猜：用户上次收起浮层后，启动时它是隐藏的，
@@ -382,6 +370,12 @@ export default function Dashboard() {
           ? { text: "未填写", tone: "warn" }
           : { text: `${total} 字`, tone: "neutral" };
       }
+      case "qa": {
+        if (!form.form.qaLibraryEnabled) return { text: "未启用", tone: "neutral" };
+        return form.form.qaLibraryPath
+          ? { text: "已启用", tone: "ok" }
+          : { text: "未导入", tone: "warn" };
+      }
       case "behavior":
         return { text: form.form.triggerMode === "auto" ? "自动" : "手动", tone: "neutral" };
       case "save": {
@@ -438,6 +432,16 @@ export default function Dashboard() {
         return (
           <span className="settings-mono">
             简历 {form.form.resume.length} 字 · 项目 {form.form.projects.length} 字
+          </span>
+        );
+      case "qa":
+        return (
+          <span className="settings-mono">
+            {form.form.qaLibraryEnabled
+              ? form.form.qaLibraryPath
+                ? `已启用 · ${form.form.qaTopK} 条 / ${form.form.qaMatchedBudget} 字`
+                : "已启用 · 未导入"
+              : "未启用"}
           </span>
         );
       case "behavior":
@@ -639,7 +643,7 @@ export default function Dashboard() {
                     id="section-session"
                     hidden={section !== "session"}
                   >
-                    <SessionCard control={session} />
+                    <SessionCard control={session} form={form.form} patch={form.patch} />
                   </div>
 
                   <div
@@ -661,6 +665,14 @@ export default function Dashboard() {
                     hidden={section !== "profile"}
                   >
                     <ProfileCard form={form.form} patch={form.patch} />
+                  </div>
+
+                  <div
+                    className="settings-section"
+                    id="section-qa"
+                    hidden={section !== "qa"}
+                  >
+                    <QaLibraryCard form={form.form} patch={form.patch} />
                   </div>
 
                   <div
@@ -687,24 +699,7 @@ export default function Dashboard() {
                           不透明度、字号与主题例外——它们是即时生效的。
                         </p>
                       </div>
-                      <div className="field-group">
-                        <p className="field-group-title">当前版本</p>
-                        <p className="muted small">
-                          {appVersion ? (
-                            <>
-                              正在运行 <strong>v{appVersion}</strong>。
-                            </>
-                          ) : (
-                            <>版本号读取中…</>
-                          )}
-                          自动更新会在启动时检查并直接升级到最新版；想手动确认是否有新版，
-                          点下面「运行环境自检」——报告第一段就是版本与模型状态。
-                        </p>
-                        <p className="muted small">
-                          反馈问题时请带上这个版本号：同一个缺陷在不同版本上是否已修，
-                          全看这个数。
-                        </p>
-                      </div>
+                      <VersionCard />
                       <div className="field-group">
                         <p className="field-group-title">环境自检</p>
                         <p className="muted small">
