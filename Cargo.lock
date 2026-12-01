@@ -1974,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "hint-store"
-version = "1.1.121"
+version = "1.1.122"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "hint-stt"
-version = "1.1.121"
+version = "1.1.122"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
