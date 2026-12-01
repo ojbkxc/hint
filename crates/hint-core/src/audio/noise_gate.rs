@@ -96,6 +96,13 @@ impl SpeechEdgeDetector {
     pub fn reset(&mut self) {
         self.speaking = false;
     }
+
+    /// 当前是否处于说话状态（用于把每块的真实状态喂给上层状态机，
+    /// 而不只是边触发）。电话模式的静默轮换需要逐块知道当前是否在说话，
+    /// 不能只依赖 `on_rms` 返回的边。
+    pub fn speaking(&self) -> bool {
+        self.speaking
+    }
 }
 
 /// 语音判定 RMS 阈值（session.rs 的 `Segmenter` 与联合状态机共用，避免语义漂移）。

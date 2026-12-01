@@ -13,15 +13,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hint_audio::{
-    AudioChunk, AudioConfig, AudioEngine, Channel, JointChannel, JointSpeechState,
+    AudioChunk, AudioConfig, AudioEngine, AudioMode, Channel, JointChannel, JointSpeechState,
     JointSpeechTransition, Levels,
 };
-use hint_core::audio::SPEECH_RMS;
+use hint_core::audio::{PhoneTurnRole, SPEECH_RMS};
 use hint_core::llm::{self, ChatRequest, Turn, TurnRole};
 use hint_core::pipeline;
 use hint_core::secret;
 use hint_core::session::{LifecycleAction, LifecycleDir, LifecycleState};
-use hint_core::settings::{Settings, TriggerMode};
+use hint_core::settings::{InterviewMode, Settings, TriggerMode};
 use hint_core::stt::{
     ClipOptions, Outage, SttGapTracker, is_covered_by_live, split_into_speech_clips,
 };
@@ -486,6 +486,16 @@ pub(crate) struct SessionShared {
     session_id: i64,
     settings: Settings,
     trigger: TriggerMode,
+    /// 电话模式标记：为真时闭出的段按 [`Self::phone_role`] 贴角色标签。
+    phone_mode: bool,
+    /// 电话模式的当前轮换角色（音频层在 speech-edge 事件里更新）。
+    /// `PhoneTurnRole::Me` = 我在说；`Interviewer` = 面试官在说。
+    /// 视频模式不使用。
+    phone_role: Mutex<PhoneTurnRole>,
+    /// 作答阶段的音频控制句柄（电话模式下用它把状态机切到「我」轮）。
+    /// 视频模式为 `None`，作答流程完全不碰音频层。句柄在 `AudioEngine::start`
+    /// 之后才拿得到，故用 `Mutex<Option<..>>` 在启动后回填。
+    answering: Mutex<Option<hint_audio::AnsweringHandle>>,
     cancelled: AtomicBool,
     answer_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// 连续多问的答案队列；worker 串行消费，不再取消上一题。
@@ -493,6 +503,18 @@ pub(crate) struct SessionShared {
     ctx: Mutex<AnswerCtx>,
     /// STT 断线恢复状态（环形缓冲 + 看门狗 + 补录队列）。
     recovery: Mutex<SttRecoveryState>,
+}
+
+impl SessionShared {
+    /// 电话模式：把当前轮换角色转成音频通道（供 SttJob 贴标签）。
+    ///
+    /// 视频模式不使用本方法（调用方用真实通道）。
+    fn phone_role_channel(&self) -> Channel {
+        match *lock(&self.phone_role) {
+            PhoneTurnRole::Interviewer => Channel::Interviewer,
+            PhoneTurnRole::Me => Channel::Me,
+        }
+    }
 }
 
 impl SessionShared {
@@ -755,7 +777,13 @@ pub(crate) fn start_session(app: &AppHandle) -> Result<i64, String> {
             .map_err(|error| format!("创建会话记录失败：{error}"))?
     };
 
+    let phone_mode = settings.interview_mode == InterviewMode::Phone;
     let config = AudioConfig {
+        mode: if phone_mode {
+            AudioMode::Phone
+        } else {
+            AudioMode::Video
+        },
         mic_device: Some(settings.mic_device.clone()).filter(|value| !value.is_empty()),
         output_device: Some(settings.output_device.clone()).filter(|value| !value.is_empty()),
         noise_gate_threshold: Some(NOISE_GATE_THRESHOLD),
@@ -791,6 +819,9 @@ pub(crate) fn start_session(app: &AppHandle) -> Result<i64, String> {
         session_id,
         trigger: settings.trigger_mode,
         settings,
+        phone_mode,
+        phone_role: Mutex::new(PhoneTurnRole::Interviewer),
+        answering: Mutex::new(None),
         cancelled: AtomicBool::new(false),
         answer_cancel: Mutex::new(None),
         answers: Mutex::new(QuestionQueue::default()),
@@ -823,10 +854,22 @@ pub(crate) fn start_session(app: &AppHandle) -> Result<i64, String> {
             if shared.cancelled.load(Ordering::Acquire) {
                 return;
             }
+            // 电话模式：采集只有麦克风通道，双方声音混在一起。音频层已用单通道
+            // 静默轮换判定「这一段归谁」，并把它记录在 `phone_role` 上。
+            //
+            // **音频管线仍是单通道**：所有块都喂同一个 Segmenter / 恢复追踪器
+            // （用 Interviewer 槽位代表「唯一的那条音频流」），这样 `total_ms`
+            // 时间轴连续、与环形缓冲/补录窗口对齐。角色只在**闭段时**用于给
+            // 这段贴标签（SttJob.channel），决定下游是「面试官问题」还是「我」。
+            let audio_channel = if shared.phone_mode {
+                Channel::Interviewer
+            } else {
+                chunk.channel
+            };
             let mut finished = Vec::new();
             let (start_ms, end_ms, rms) = {
                 let mut guard = lock(&segmenters);
-                let segmenter = match chunk.channel {
+                let segmenter = match audio_channel {
                     Channel::Interviewer => &mut guard.interviewer,
                     Channel::Me => &mut guard.me,
                 };
@@ -834,11 +877,11 @@ pub(crate) fn start_session(app: &AppHandle) -> Result<i64, String> {
                 let rms = segmenter.push(&chunk.samples, &mut finished);
                 (before, segmenter.total_ms, rms)
             };
-            // 断线恢复：喂环形缓冲 + 看门狗。
+            // 断线恢复：喂环形缓冲 + 看门狗（同样走单通道）。
             let dur_ms = (end_ms - start_ms).max(0) as u64;
             let stalled = {
                 let mut recovery = lock(&shared.recovery);
-                let tracker = match chunk.channel {
+                let tracker = match audio_channel {
                     Channel::Interviewer => &mut recovery.interviewer,
                     Channel::Me => &mut recovery.me,
                 };
@@ -865,9 +908,15 @@ pub(crate) fn start_session(app: &AppHandle) -> Result<i64, String> {
                 tracing::warn!("语音识别停滞，中止当前推理并回收 worker 触发冷启");
                 client.abort();
             }
+            // 电话模式：闭出的段按当前轮换角色贴标签；视频模式沿用真实通道。
+            let segment_channel = if shared.phone_mode {
+                shared.phone_role_channel()
+            } else {
+                chunk.channel
+            };
             for segment in finished {
                 let job = SttJob {
-                    channel: chunk.channel,
+                    channel: segment_channel,
                     wav: encode_wav(&segment.samples),
                     start_ms: segment.start_ms,
                     end_ms: segment.end_ms,
@@ -877,7 +926,7 @@ pub(crate) fn start_session(app: &AppHandle) -> Result<i64, String> {
                 //
                 // 默认完全关闭——只有在用户显式把 `HINT_DUMP_STT` 指向一个目录时
                 // 才写盘，隐私边界（不落盘）对正常使用不变。
-                dump_segment_if_requested(chunk.channel, segment.start_ms, &job.wav);
+                dump_segment_if_requested(segment_channel, segment.start_ms, &job.wav);
                 match jobs.try_send(job) {
                     Ok(()) => {}
                     Err(std::sync::mpsc::TrySendError::Full(_)) => {
@@ -934,6 +983,17 @@ pub(crate) fn start_session(app: &AppHandle) -> Result<i64, String> {
             if shared.cancelled.load(Ordering::Acquire) {
                 return;
             }
+            // 电话模式：音频层在 speech-edge 里给出当前轮换角色。记下来供采集
+            // 回调给闭出的段贴标签。只在**开口**（speaking=true）时更新——闭口
+            // 边（joint=neither）的角色已不确定，保留段内最后一次已知角色，避免
+            // 把「我」轮误写回面试官。视频模式不读这个字段。
+            if shared.phone_mode && transition.speaking {
+                let role = match transition.channel {
+                    JointChannel::Interviewer => PhoneTurnRole::Interviewer,
+                    JointChannel::Me => PhoneTurnRole::Me,
+                };
+                *lock(&shared.phone_role) = role;
+            }
             emit(
                 &app,
                 EVT_SPEECH_EDGE,
@@ -965,6 +1025,12 @@ pub(crate) fn start_session(app: &AppHandle) -> Result<i64, String> {
         let message = "音频采集启动后立即停止，请检查音频设备与隐私权限后重试。".to_string();
         emit_status(app, "error", &message);
         return Err(message);
+    }
+
+    // 电话模式：把可克隆的作答控制句柄回填进共享状态，供作答 worker 在生成
+    // 开始/结束时把静默轮换状态机切到「我」轮。视频模式不设（保持 None）。
+    if phone_mode {
+        *lock(&shared.answering) = Some(handle.answering_handle());
     }
 
     let dispatch_done: Arc<crate::DispatchDone> =
@@ -1920,11 +1986,24 @@ async fn answer_one(app: &AppHandle, shared: &Arc<SessionShared>, job: QueuedQue
         gate_cancel.load(Ordering::Acquire) || gate_shared.cancelled.load(Ordering::Acquire)
     };
     let mut emit_delta = |delta: &str| emit(app, EVT_ANSWER_DELTA, json!({ "text": delta }));
+
+    // 电话模式：进入作答。通知静默轮换状态机切到「我」轮——候选人念答案期间的
+    // 语音归「我」、不触发生成。视频模式该句柄为 None，是空操作。
+    let answering_handle = lock(&shared.answering).clone();
+    if let Some(handle) = &answering_handle {
+        handle.set_answering(true);
+    }
+
     let StreamRun {
         partial,
         ttft_ms,
         outcome,
     } = stream_chat(&settings, request, &cancel, &gate, &mut emit_delta).await;
+
+    // 作答结束（无论成败/取消）：转回「我」轮静默挂起，等静默边界正常闭段。
+    if let Some(handle) = &answering_handle {
+        handle.set_answering(false);
+    }
 
     let outcome = match outcome {
         Ok(stats) => AnswerOutcome::Completed(stats),

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_OVERLAY_CONTENT_PROTECTED,
+  DEFAULT_QA_MATCHED_BUDGET,
+  DEFAULT_QA_MIN_SCORE,
+  DEFAULT_QA_TOP_K,
+  MIN_QA_MATCHED_BUDGET,
   DEFAULT_STT_LANGUAGE,
   DEFAULT_OVERLAY_FONT_SCALE,
   DEFAULT_OVERLAY_OPACITY,
@@ -9,6 +13,9 @@ import {
   MIN_OVERLAY_OPACITY,
   normalizeBaseUrl,
   normalizeOpacity,
+  normalizeQaBudget,
+  normalizeQaMinScore,
+  normalizeQaTopK,
   normalizeSettings,
 } from "./types";
 
@@ -74,6 +81,8 @@ describe("normalizeSettings", () => {
         materialsChangedAt: 0,
         answerStyle: "concise",
         triggerMode: "auto",
+        // 新增 interviewMode 字段（视频默认）：整对象断言必须补上。
+        interviewMode: "video",
         micDevice: "",
         outputDevice: "",
         overlayOpacity: DEFAULT_OVERLAY_OPACITY,
@@ -88,6 +97,13 @@ describe("normalizeSettings", () => {
         proxyMode: "system",
         proxyUrl: "",
         sttLanguage: DEFAULT_STT_LANGUAGE,
+        // 新增 QA 题库字段（默认全关）：整对象断言必须补上。
+        qaLibraryEnabled: false,
+        qaLibraryPath: "",
+        qaMatchedBudget: DEFAULT_QA_MATCHED_BUDGET,
+        qaTopK: DEFAULT_QA_TOP_K,
+        qaMinScore: DEFAULT_QA_MIN_SCORE,
+        qaVectorEnabled: false,
         schemaVersion: 1,
       });
     }
@@ -123,6 +139,13 @@ describe("normalizeSettings", () => {
         proxyUrl: "",
         sttLanguage: DEFAULT_STT_LANGUAGE,
         schemaVersion: 1,
+        // QA 题库字段：合法值应原样透传。
+        qaLibraryEnabled: true,
+        qaLibraryPath: "E:\\qa\\qa_index.json",
+        qaMatchedBudget: 900,
+        qaTopK: 4,
+        qaMinScore: 0.8,
+        qaVectorEnabled: true,
     });
     expect(settings).toEqual({
       provider: "anthropic",
@@ -133,6 +156,7 @@ describe("normalizeSettings", () => {
       materialsChangedAt: 0,
       answerStyle: "outline",
       triggerMode: "manual",
+      interviewMode: "video",
       micDevice: "mic-1",
       outputDevice: "spk-2",
       overlayOpacity: 0.5,
@@ -147,6 +171,12 @@ describe("normalizeSettings", () => {
         proxyUrl: "",
         sttLanguage: DEFAULT_STT_LANGUAGE,
         schemaVersion: 1,
+        qaLibraryEnabled: true,
+        qaLibraryPath: "E:\\qa\\qa_index.json",
+        qaMatchedBudget: 900,
+        qaTopK: 4,
+        qaMinScore: 0.8,
+        qaVectorEnabled: true,
     });
   });
 
@@ -177,6 +207,22 @@ describe("normalizeSettings", () => {
     expect(normalizeSettings({ triggerMode: "both" }).triggerMode).toBe(
       "auto",
     );
+  });
+
+  it("interviewMode：只认 video/phone，缺失或非法回落 video", () => {
+    expect(normalizeSettings({ interviewMode: "phone" }).interviewMode).toBe(
+      "phone",
+    );
+    expect(normalizeSettings({ interviewMode: "video" }).interviewMode).toBe(
+      "video",
+    );
+    // 字段缺失（老配置）= 视频，行为与升级前一致。
+    expect(normalizeSettings({}).interviewMode).toBe("video");
+    // 非法值也回落 video。
+    expect(normalizeSettings({ interviewMode: "zoom" }).interviewMode).toBe(
+      "video",
+    );
+    expect(normalizeSettings({ interviewMode: 1 }).interviewMode).toBe("video");
   });
 
   it("蛇形 overlay_opacity 也被识别并钳位", () => {
@@ -276,5 +322,59 @@ describe("事件与容量契约", () => {
     expect(normalizeSettings({}).schemaVersion).toBe(1);
     // 脏值同样回落当前版本。
     expect(normalizeSettings({ schemaVersion: "bad" }).schemaVersion).toBe(1);
+  });
+
+  it("QA 题库开关与路径：默认关/空，显式开启与路径原样透传", () => {
+    expect(normalizeSettings({}).qaLibraryEnabled).toBe(false);
+    expect(normalizeSettings({}).qaLibraryPath).toBe("");
+    expect(normalizeSettings({ qaLibraryEnabled: true }).qaLibraryEnabled).toBe(
+      true,
+    );
+    expect(
+      normalizeSettings({ qaLibraryPath: "E:\\qa\\qa_index.json" }).qaLibraryPath,
+    ).toBe("E:\\qa\\qa_index.json");
+    // 向量开关 v2 预留：默认关，显式开可透传。
+    expect(normalizeSettings({}).qaVectorEnabled).toBe(false);
+    expect(normalizeSettings({ qaVectorEnabled: true }).qaVectorEnabled).toBe(
+      true,
+    );
+  });
+
+  it("normalizeQaBudget：合法值透传，越界钳位，脏值回落默认", () => {
+    expect(normalizeQaBudget(1000)).toBe(1000);
+    expect(normalizeQaBudget(900)).toBe(900);
+    expect(normalizeQaBudget(100)).toBe(MIN_QA_MATCHED_BUDGET);
+    expect(normalizeQaBudget(50)).toBe(MIN_QA_MATCHED_BUDGET);
+    expect(normalizeQaBudget(9999)).toBe(4000);
+    expect(normalizeQaBudget("1200")).toBe(1200);
+    expect(normalizeQaBudget(Number.NaN)).toBe(DEFAULT_QA_MATCHED_BUDGET);
+    expect(normalizeQaBudget("bad")).toBe(DEFAULT_QA_MATCHED_BUDGET);
+    expect(normalizeQaBudget(null)).toBe(DEFAULT_QA_MATCHED_BUDGET);
+    // normalizeSettings 走同一归一。
+    expect(normalizeSettings({ qaMatchedBudget: 900 }).qaMatchedBudget).toBe(900);
+    expect(normalizeSettings({ qaMatchedBudget: -5 }).qaMatchedBudget).toBe(
+      MIN_QA_MATCHED_BUDGET,
+    );
+  });
+
+  it("normalizeQaTopK：合法值透传，越界钳位，脏值回落默认", () => {
+    expect(normalizeQaTopK(5)).toBe(5);
+    expect(normalizeQaTopK(4)).toBe(4);
+    expect(normalizeQaTopK(0)).toBe(1);
+    expect(normalizeQaTopK(99)).toBe(10);
+    expect(normalizeQaTopK(3.6)).toBe(4);
+    expect(normalizeQaTopK(Number.NaN)).toBe(DEFAULT_QA_TOP_K);
+    expect(normalizeQaTopK("bad")).toBe(DEFAULT_QA_TOP_K);
+    expect(normalizeSettings({ qaTopK: 4 }).qaTopK).toBe(4);
+  });
+
+  it("normalizeQaMinScore：合法值透传，越界钳位，脏值回落默认", () => {
+    expect(normalizeQaMinScore(0.5)).toBe(0.5);
+    expect(normalizeQaMinScore(0.8)).toBe(0.8);
+    expect(normalizeQaMinScore(-1)).toBe(0);
+    expect(normalizeQaMinScore(99)).toBe(5);
+    expect(normalizeQaMinScore(Number.NaN)).toBe(DEFAULT_QA_MIN_SCORE);
+    expect(normalizeQaMinScore("bad")).toBe(DEFAULT_QA_MIN_SCORE);
+    expect(normalizeSettings({ qaMinScore: 0.8 }).qaMinScore).toBe(0.8);
   });
 });

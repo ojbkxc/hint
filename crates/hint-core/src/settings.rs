@@ -96,6 +96,34 @@ impl ThemeKind {
     }
 }
 
+/// 面试采集模式：视频 / 电话。
+///
+/// - **视频**（默认）：双通道采集——系统声（面试官）走 WASAPI loopback，
+///   麦克风（我）走 cpal；两通道可物理分离，联合状态机直接判定谁在说。
+/// - **电话**：**单通道**采集。电话面试里双方声音都混在同一个麦克风信号里，
+///   无法物理分离，因此只起麦克风线程、跳过系统声 loopback；靠单通道的
+///   静默轮换状态机（[`crate::audio::PhoneTurnTracker`]）判断这一轮归谁。
+///
+/// `serde` 采用小写字面量（`video` / `phone`），与前端一致；老配置没有这个
+/// 字段，靠 `#[serde(default)]` 补成 `Video`（默认），不影响既有用户。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InterviewMode {
+    #[default]
+    Video,
+    Phone,
+}
+
+impl InterviewMode {
+    /// 与前端 `Settings.interviewMode` 的字面量保持一致。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InterviewMode::Video => "video",
+            InterviewMode::Phone => "phone",
+        }
+    }
+}
+
 /// 浮层的位置与大小（**逻辑像素**）。
 ///
 /// 存逻辑像素的理由：同一份配置可能在不同缩放比的显示器上启动，逻辑尺寸才能
@@ -148,6 +176,13 @@ pub struct Settings {
     pub materials_changed_at: i64,
     pub answer_style: AnswerStyle,
     pub trigger_mode: TriggerMode,
+    /// 面试采集模式（默认视频）。
+    ///
+    /// 见 [`InterviewMode`]。电话模式下只起麦克风、跳过系统声 loopback，靠
+    /// 单通道静默轮换判断谁在说话；视频模式双通道物理分离，行为与升级前
+    /// **完全一致**（此字段为纯增量）。
+    #[serde(default)]
+    pub interview_mode: InterviewMode,
     /// 麦克风设备 ID；空串表示系统默认输入设备。
     #[serde(default)]
     pub mic_device: String,
@@ -217,6 +252,41 @@ pub struct Settings {
     /// 「备份了配置但档案丢了」。
     #[serde(default)]
     pub profile: Option<crate::profile::Profile>,
+    /// 面试题库（QA 库）开关。
+    ///
+    /// **默认关**。关（或库文件缺失/损坏/为空）时 `system_prompt_for` 完全不注入
+    /// QA 段，输出与升级前**逐字节一致**（零行为变化）。开启后进入三态注入：
+    /// profile 非空走分层拼接，profile 空时用 QA 检索替代全量注入（见
+    /// [`Settings::system_prompt_for`]。
+    #[serde(default)]
+    pub qa_library_enabled: bool,
+    /// QA 库文件（`qa_index.json`）路径，由命令层 `qa_library_save` 写入并回写。
+    ///
+    /// 空串 = 未导入。用户不手改此字段，界面只读展示。
+    #[serde(default)]
+    pub qa_library_path: String,
+    /// QA 检索段（命中问答）字符预算（报告口径 900–1100，默认 1000）。
+    ///
+    /// 默认值引用 [`crate::qa_index::QA_MATCHED_CHAR_BUDGET`]，配置缺省与检索
+    /// 内置口径不漂移。
+    #[serde(default = "default_qa_matched_budget")]
+    pub qa_matched_budget: usize,
+    /// QA 检索 top-k（报告口径 4–5，默认 5）。
+    ///
+    /// 默认值引用 [`crate::qa_index::DEFAULT_QA_TOP_K`]。
+    #[serde(default = "default_qa_top_k")]
+    pub qa_top_k: usize,
+    /// QA 检索最小分阈值：低于该分的块不注入（宁可 0 命中让模型自答）。
+    ///
+    /// 默认值引用 [`crate::qa_index::MIN_SCORE`]。
+    #[serde(default = "default_qa_min_score")]
+    pub qa_min_score: f32,
+    /// 向量检索开关（**v2 预留，默认关**）。
+    ///
+    /// v1 是纯关键词检索（零依赖、离线、毫秒级）；向量路径尚未实现，此开关
+    /// 只为设置页与配置文件预留扩展位，当前不改变任何检索行为。
+    #[serde(default)]
+    pub qa_vector_enabled: bool,
     /// 出网代理模式：direct（默认）/ system（跟随系统）/ manual（手填）。
     ///
     /// 装代理软件的用户不开这个连不上模型接口；但本地回环（IPC、STT worker）
@@ -261,6 +331,22 @@ fn default_overlay_visible() -> bool {
 
 fn default_stt_language() -> String {
     "zh".to_string()
+}
+
+/// QA 检索段字符预算默认值：与 `qa_index::QA_MATCHED_CHAR_BUDGET` 同源，
+/// 保证「配置缺省」与「检索内置口径」不会各改各的而漂移。
+fn default_qa_matched_budget() -> usize {
+    crate::qa_index::QA_MATCHED_CHAR_BUDGET
+}
+
+/// QA 检索 top-k 默认值：与 `qa_index::DEFAULT_QA_TOP_K` 同源。
+fn default_qa_top_k() -> usize {
+    crate::qa_index::DEFAULT_QA_TOP_K
+}
+
+/// QA 检索最小分阈值默认值：与 `qa_index::MIN_SCORE` 同源。
+fn default_qa_min_score() -> f32 {
+    crate::qa_index::MIN_SCORE
 }
 
 /// 浮层内容保护默认**关**：见 `overlay_content_protected` 字段上的实测说明——
@@ -323,6 +409,8 @@ impl Default for Settings {
             materials_changed_at: 0,
             answer_style: AnswerStyle::Concise,
             trigger_mode: TriggerMode::Auto,
+            // 默认视频：既有用户的采集行为与升级前完全一致。
+            interview_mode: InterviewMode::Video,
             mic_device: String::new(),
             output_device: String::new(),
             overlay_opacity: default_overlay_opacity(),
@@ -337,6 +425,14 @@ impl Default for Settings {
             overlay_bounds: None,
             overlay_visible: true,
             profile: None,
+            // QA 题库默认全关：不启用、无路径、预算/top-k/阈值走检索内置默认、
+            // 向量开关为 v2 预留（默认关）。老配置缺这些字段时行为与升级前一致。
+            qa_library_enabled: false,
+            qa_library_path: String::new(),
+            qa_matched_budget: default_qa_matched_budget(),
+            qa_top_k: default_qa_top_k(),
+            qa_min_score: default_qa_min_score(),
+            qa_vector_enabled: false,
             // 新建的配置已经是当前结构，不需要迁移。
             schema_version: SCHEMA_VERSION,
         }
@@ -548,22 +644,115 @@ impl Settings {
         prompt
     }
 
-    /// 按**当前问题**组装 system prompt：整理过档案就走省 token 的检索路径，
-    /// 没整理过则退回全量注入（老行为）。
+    /// 按**当前问题**组装 system prompt。**三态注入**：
     ///
-    /// 为什么需要问题：档案的检索段要按问题挑片段。全量注入（[`system_prompt`]）
-    /// 不知道问题是什么，只能把所有资料都塞进去——这正是首字慢的来源。
+    /// 1. **profile 非空** → header + QA 常驻段 + 相关经历（profile 检索）+
+    ///    参考问答（QA 检索），分层拼接，两套检索互不挤占预算（各用各的预算截断）；
+    /// 2. **profile 空 + QA 库启用** → header + QA 检索（常驻 + 动态）。这是**最大
+    ///    单点收益**：绕开 ~25000 字的全量注入，prefill 量骤降，TTFT 随之下降；
+    /// 3. **两者皆空** → 现有全量注入（[`system_prompt`]，**不变**，兜底）。
     ///
-    /// 两条路径互斥：整理过之后不再注入 `resume`/`projects` 原文，否则省下的
-    /// token 又全花回去了。
+    /// 注入顺序（状态①）：prompt_header → QA 常驻段（≈360 字，头部整理原则 +
+    /// 检查清单，固定注入不检索）→ 相关经历 → 参考问答。实时场景补充的位置不动，
+    /// 仍由 `pipeline::build_system_prompt` 在末尾追加。
+    ///
+    /// **行为零变化**：QA 库未启用、路径为空、或库文件缺失/损坏/为空时，QA 段
+    /// 整段跳过，输出与升级前逐字节一致（状态①b 就是原来的两态路径）。
     pub fn system_prompt_for(&self, question: &str) -> String {
-        let Some(profile) = self.profile.as_ref().filter(|p| !p.is_empty()) else {
-            return self.system_prompt();
-        };
+        let profile = self.profile.as_ref().filter(|p| !p.is_empty());
+        let qa = self.qa_index_for_prompt();
 
-        let mut prompt = self.prompt_header(self.style_clause());
-        prompt.push_str(&profile.retrieve(question).to_prompt());
-        prompt
+        match (profile, qa) {
+            // ① profile 非空：header + QA 常驻段 + 相关经历 + 参考问答（分层拼接）。
+            (Some(profile), Some(qa)) => {
+                let qa_result = qa.retrieve_with_min_score(
+                    question,
+                    self.qa_matched_budget,
+                    self.qa_top_k,
+                    self.qa_min_score,
+                );
+                let mut prompt = self.prompt_header(self.style_clause());
+                prompt.push_str(&qa_always_section(&qa_result));
+                prompt.push_str(&profile.retrieve(question).to_prompt());
+                prompt.push_str(&qa_matched_section(&qa_result));
+                prompt
+            }
+            // ①b profile 非空、无 QA 库：header + profile 检索（原有两态路径，不变）。
+            (Some(profile), None) => {
+                let mut prompt = self.prompt_header(self.style_clause());
+                prompt.push_str(&profile.retrieve(question).to_prompt());
+                prompt
+            }
+            // ② profile 空 + QA 库启用：header + QA 检索（常驻 + 动态），绕开全量注入。
+            (None, Some(qa)) => {
+                let mut prompt = self.prompt_header(self.style_clause());
+                prompt.push_str(
+                    &qa.retrieve_with_min_score(
+                        question,
+                        self.qa_matched_budget,
+                        self.qa_top_k,
+                        self.qa_min_score,
+                    )
+                    .to_prompt(),
+                );
+                prompt
+            }
+            // ③ 皆空：现有全量注入（不变，兜底）。
+            (None, None) => self.system_prompt(),
+        }
+    }
+
+    /// 加载 QA 库并构建关键词索引；未启用 / 路径为空 / 文件缺失或损坏时返回
+    /// `None`（调用方整段跳过 QA 注入，行为零变化）。
+    ///
+    /// 库文件只有几十 KB，加载 + 建索引是毫秒级，远小于模型调用本身，因此
+    /// **按问题现读、不做缓存**——避免「配置与缓存不同步」这类更难查的不一致。
+    /// 文件损坏只记 debug 级日志，避免每个问题都刷错误。
+    fn qa_index_for_prompt(&self) -> Option<crate::qa_index::QaKeywordIndex> {
+        if !self.qa_library_enabled {
+            return None;
+        }
+        let path = self.qa_library_path.trim();
+        if path.is_empty() {
+            return None;
+        }
+        match crate::qa_index::load_qa_index(std::path::Path::new(path)) {
+            Ok(file) if !file.library.is_empty() => {
+                Some(crate::qa_index::build_keyword_index(file.library))
+            }
+            Ok(_) => None,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    path,
+                    "QA 库文件缺失或损坏，跳过 QA 段注入（行为与未启用一致）"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// QA 常驻段（头部整理原则 + 检查清单）：固定注入、不参与检索。
+///
+/// 标题与 [`crate::qa_index::QaRetrieval::to_prompt`] 的「面试常备要点」保持一致，
+/// 保证状态①（分层拼接，常驻段要插在 profile 之前）与状态②（直接 to_prompt）
+/// 的段落措辞一致，不会因装配方式不同而出现两种标题。
+fn qa_always_section(retrieval: &crate::qa_index::QaRetrieval) -> String {
+    if retrieval.always.is_empty() {
+        String::new()
+    } else {
+        format!("\n面试常备要点：\n{}\n", retrieval.always)
+    }
+}
+
+/// QA 命中段（参考问答）：有命中才注入，0 命中返回空串（整段跳过，让模型按
+/// 事实边界自答——答非所问比 0 命中更糟）。
+fn qa_matched_section(retrieval: &crate::qa_index::QaRetrieval) -> String {
+    if retrieval.matched.is_empty() {
+        String::new()
+    } else {
+        format!("\n参考问答：\n{}\n", retrieval.matched)
     }
 }
 
@@ -821,6 +1010,7 @@ mod tests {
         assert_eq!(json["provider"], "openai");
         assert_eq!(json["answerStyle"], "concise");
         assert_eq!(json["triggerMode"], "auto");
+        assert_eq!(json["interviewMode"], "video");
         assert_eq!(json["baseUrl"], "https://api.deepseek.com/v1");
 
         let parsed: Settings = serde_json::from_value(serde_json::json!({
@@ -828,12 +1018,14 @@ mod tests {
             "baseUrl": "https://generativelanguage.googleapis.com",
             "model": "gemini-2.5-flash",
             "answerStyle": "outline",
-            "triggerMode": "manual"
+            "triggerMode": "manual",
+            "interviewMode": "phone"
         }))
         .expect("解析（缺省字段用默认）");
         assert_eq!(parsed.provider, ProviderKind::Gemini);
         assert_eq!(parsed.answer_style, AnswerStyle::Outline);
         assert_eq!(parsed.trigger_mode, TriggerMode::Manual);
+        assert_eq!(parsed.interview_mode, InterviewMode::Phone);
         assert!(parsed.resume.is_empty());
         assert!(parsed.mic_device.is_empty());
     }
@@ -959,6 +1151,43 @@ mod tests {
         assert_eq!(ThemeKind::Light.as_str(), "light");
         let parsed: Settings = serde_json::from_value(json).expect("反序列化");
         assert_eq!(parsed.theme, ThemeKind::Dark);
+    }
+
+    /// 面试模式默认视频：老配置没有这个字段时补成 Video，采集行为不变。
+    #[test]
+    fn interview_mode_defaults_to_video() {
+        assert_eq!(Settings::default().interview_mode, InterviewMode::Video);
+        // 缺字段的老配置也应解析成功并落到 Video。
+        let parsed: Settings = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "baseUrl": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+            "answerStyle": "concise",
+            "triggerMode": "auto"
+        }))
+        .expect("缺 interviewMode 也应解析");
+        assert_eq!(parsed.interview_mode, InterviewMode::Video);
+    }
+
+    /// 面试模式在 JSON 里是小写字面量，与前端一致。
+    #[test]
+    fn interview_mode_roundtrips_as_lowercase_literal() {
+        let settings = Settings {
+            interview_mode: InterviewMode::Phone,
+            ..Settings::default()
+        };
+        let json = serde_json::to_value(&settings).expect("序列化");
+        assert_eq!(json["interviewMode"], "phone");
+        assert_eq!(InterviewMode::Phone.as_str(), "phone");
+        assert_eq!(InterviewMode::Video.as_str(), "video");
+        let parsed: Settings = serde_json::from_value(json).expect("反序列化");
+        assert_eq!(parsed.interview_mode, InterviewMode::Phone);
+
+        // 顺带确认默认是 video 字面量。
+        assert_eq!(
+            serde_json::to_value(Settings::default()).expect("序列化")["interviewMode"],
+            "video"
+        );
     }
 
     #[test]
@@ -1110,5 +1339,311 @@ mod tests {
             prompt.contains("我的简历"),
             "空档案应退回全量注入：{prompt}"
         );
+    }
+
+    // ---- QA 题库：三态注入装配 ----
+
+    use crate::qa_index::{
+        DEFAULT_QA_TOP_K, MIN_SCORE, QA_MATCHED_CHAR_BUDGET, QaLibrary, parse_qa_bytes,
+        save_qa_index,
+    };
+
+    /// 黄金语料（与 qa_index 测试同一份 fixture）解析成库。
+    fn golden_qa_library() -> QaLibrary {
+        parse_qa_bytes(
+            include_bytes!("../tests/fixtures/qa_sample.txt"),
+            "qa-demo",
+            "软件测试面试题_最终版.txt",
+        )
+        .expect("黄金样例应能解析")
+    }
+
+    /// 把 QA 库写入临时 qa_index 文件，返回文件路径。
+    fn write_qa_index_file(library: &QaLibrary) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hint-settings-qa-{}-{}",
+            std::process::id(),
+            TEMP_QA_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("qa_index.json");
+        save_qa_index(library, &path, None, 1_700_000_000_000).expect("写 QA 库文件");
+        path
+    }
+
+    /// 测试内递增序号：并发跑测试时临时目录不互踩。
+    static TEMP_QA_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// 默认配置的 QA 字段：全部关闭/走检索内置默认，老配置缺字段时行为不变。
+    #[test]
+    fn qa_settings_default_match_builtin_retrieval_constants() {
+        let settings = Settings::default();
+        assert!(!settings.qa_library_enabled, "QA 开关默认关（零行为变化）");
+        assert!(settings.qa_library_path.is_empty());
+        assert_eq!(settings.qa_matched_budget, QA_MATCHED_CHAR_BUDGET);
+        assert_eq!(settings.qa_top_k, DEFAULT_QA_TOP_K);
+        assert_eq!(settings.qa_min_score, MIN_SCORE);
+        assert!(!settings.qa_vector_enabled, "向量开关 v2 预留，默认关");
+    }
+
+    /// QA 字段的 JSON 形状与老配置兼容：camelCase、缺字段取默认。
+    #[test]
+    fn qa_settings_serde_shape_and_defaults() {
+        let settings = Settings {
+            qa_library_enabled: true,
+            qa_library_path: "E:\\qa\\qa_index.json".into(),
+            qa_matched_budget: 900,
+            qa_top_k: 4,
+            qa_min_score: 0.8,
+            qa_vector_enabled: true,
+            ..Settings::default()
+        };
+        let json = serde_json::to_value(&settings).expect("序列化");
+        assert_eq!(json["qaLibraryEnabled"], true);
+        assert_eq!(json["qaLibraryPath"], "E:\\qa\\qa_index.json");
+        assert_eq!(json["qaMatchedBudget"], 900);
+        assert_eq!(json["qaTopK"], 4);
+        // f32 序列化有精度损失（0.8 → 0.800000011920929），用容差比较。
+        let min_score = json["qaMinScore"].as_f64().expect("qaMinScore 应为数字");
+        assert!(
+            (min_score - 0.8).abs() < 1e-6,
+            "qaMinScore 应为 0.8，实际 {min_score}"
+        );
+        assert_eq!(json["qaVectorEnabled"], true);
+
+        // 老配置没有这些字段：解析成功且全部落默认（行为与升级前一致）。
+        let parsed: Settings = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "baseUrl": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+            "answerStyle": "concise",
+            "triggerMode": "auto"
+        }))
+        .expect("缺 QA 字段也应解析");
+        assert!(!parsed.qa_library_enabled);
+        assert_eq!(parsed.qa_matched_budget, QA_MATCHED_CHAR_BUDGET);
+        assert_eq!(parsed.qa_top_k, DEFAULT_QA_TOP_K);
+        assert_eq!(parsed.qa_min_score, MIN_SCORE);
+    }
+
+    /// 状态③：QA 未启用（默认）且无档案 → 全量注入，逐字节不变。
+    #[test]
+    fn qa_disabled_falls_back_to_full_injection_unchanged() {
+        let settings = Settings {
+            resume: "我的简历".into(),
+            projects: "我的项目".into(),
+            ..Settings::default()
+        };
+        let prompt = settings.system_prompt_for("随便问");
+        assert_eq!(
+            prompt,
+            settings.system_prompt(),
+            "QA 未启用时 system_prompt_for 必须与全量注入逐字节一致（零行为变化）"
+        );
+    }
+
+    /// 状态①b：QA 未启用但有档案 → 原有两态路径（header + profile 检索），逐字节不变。
+    #[test]
+    fn qa_disabled_with_profile_matches_two_state_path() {
+        use crate::profile::{Fact, FactKind, Profile};
+
+        let profile = Profile {
+            organized_at: 1,
+            sources: vec![],
+            facts: vec![Fact::new(
+                FactKind::Project,
+                "[P1] 自动化平台 Playwright",
+                vec!["自动化".into()],
+            )],
+        };
+        let settings = Settings {
+            resume: "我的简历".into(),
+            profile: Some(profile.clone()),
+            ..Settings::default()
+        };
+        let question = "自动化怎么做的";
+
+        let expected = {
+            let mut prompt = settings.prompt_header(settings.style_clause());
+            prompt.push_str(&profile.retrieve(question).to_prompt());
+            prompt
+        };
+        assert_eq!(
+            settings.system_prompt_for(question),
+            expected,
+            "QA 未启用时档案路径必须与升级前逐字节一致"
+        );
+    }
+
+    /// 状态②：profile 空 + QA 启用 → header + QA 检索，绕开全量注入（最大单点收益）。
+    #[test]
+    fn profile_empty_qa_enabled_replaces_full_injection() {
+        let path = write_qa_index_file(&golden_qa_library());
+        let settings = Settings {
+            resume: "简历原文".repeat(600),
+            projects: "项目原文".repeat(600),
+            qa_library_enabled: true,
+            qa_library_path: path.to_string_lossy().to_string(),
+            ..Settings::default()
+        };
+
+        let full = Settings {
+            qa_library_enabled: false,
+            ..settings.clone()
+        }
+        .system_prompt_for("接口测试的流程");
+        assert!(full.contains("简历原文"), "对照：QA 关时全量注入简历原文");
+
+        let prompt = settings.system_prompt_for("接口测试的流程");
+        assert!(
+            prompt.contains("面试常备要点"),
+            "状态②应注入 QA 常驻段：{prompt}"
+        );
+        assert!(
+            prompt.contains("参考问答"),
+            "状态②应注入 QA 命中段（接口测试问题有命中）：{prompt}"
+        );
+        assert!(
+            !prompt.contains("简历原文") && !prompt.contains("项目原文"),
+            "状态②绕开全量注入：不该再出现简历/项目原文"
+        );
+        let full_len = full.chars().count();
+        let qa_len = prompt.chars().count();
+        assert!(
+            qa_len * 2 < full_len,
+            "状态②应显著短于全量注入：{full_len} → {qa_len}"
+        );
+    }
+
+    /// 状态①：profile 非空 + QA 启用 → 分层拼接，顺序
+    /// header → QA 常驻段 → 相关经历 → 参考问答。
+    #[test]
+    fn profile_and_qa_layered_in_order() {
+        use crate::profile::{Fact, FactKind, Profile};
+
+        let path = write_qa_index_file(&golden_qa_library());
+        let profile = Profile {
+            organized_at: 1,
+            sources: vec![],
+            facts: vec![
+                Fact::new(FactKind::Basics, "张三 5年测试开发", vec![]),
+                Fact::new(
+                    FactKind::Project,
+                    "[P2] 接口自动化测试平台",
+                    vec!["接口".into(), "测试".into()],
+                ),
+            ],
+        };
+        let settings = Settings {
+            resume: "我的简历".into(),
+            profile: Some(profile),
+            qa_library_enabled: true,
+            qa_library_path: path.to_string_lossy().to_string(),
+            ..Settings::default()
+        };
+
+        let question = "接口测试的流程";
+        let prompt = settings.system_prompt_for(question);
+
+        assert!(
+            prompt.contains("你是候选人的实时面试提词器"),
+            "应含 prompt header"
+        );
+        assert!(prompt.contains("面试常备要点"), "应含 QA 常驻段");
+        assert!(prompt.contains("候选人档案"), "应含 profile 常驻段");
+        assert!(prompt.contains("相关经历"), "应含 profile 命中段");
+        assert!(prompt.contains("参考问答"), "应含 QA 命中段");
+        assert!(
+            !prompt.contains("我的简历"),
+            "profile 非空时不再全量注入简历原文"
+        );
+
+        // 顺序：header < QA 常驻段 < 相关经历 < 参考问答。
+        let find = |needle: &str| {
+            prompt
+                .find(needle)
+                .unwrap_or_else(|| panic!("应能找到「{needle}」"))
+        };
+        assert!(find("你是候选人的实时面试提词器") < find("面试常备要点"));
+        assert!(find("面试常备要点") < find("候选人档案"));
+        assert!(find("候选人档案") < find("相关经历"));
+        assert!(find("相关经历") < find("参考问答"));
+    }
+
+    /// 状态①：QA 命中段按配置预算截断（预览与实际发送同口径）。
+    #[test]
+    fn qa_matched_section_respects_configured_budget() {
+        use crate::profile::{Fact, FactKind, Profile};
+
+        let path = write_qa_index_file(&golden_qa_library());
+        let settings = Settings {
+            resume: "我的简历".into(),
+            profile: Some(Profile {
+                organized_at: 1,
+                sources: vec![],
+                facts: vec![Fact::new(FactKind::Basics, "张三 5年测试开发", vec![])],
+            }),
+            qa_library_enabled: true,
+            qa_library_path: path.to_string_lossy().to_string(),
+            // 预算压到 150：只装得下一条短块，长块被截掉。
+            qa_matched_budget: 150,
+            ..Settings::default()
+        };
+
+        let prompt = settings.system_prompt_for("接口测试的流程");
+        // 预算 150 只装得下短块：若命中段存在则必须不超预算；0 命中则整段跳过，
+        // 两者都是合法结果（装配层对空命中就是整段不追加）。
+        match prompt.split("参考问答：\n").nth(1) {
+            Some(matched) => {
+                let matched = matched.trim_end_matches('\n');
+                assert!(
+                    matched.chars().count() <= 150,
+                    "命中段不应超预算：{} 字（预算 150）",
+                    matched.chars().count()
+                );
+            }
+            None => assert!(!prompt.contains("参考问答"), "0 命中时不该出现参考问答段"),
+        }
+        // 常驻段不受预算约束。
+        assert!(prompt.contains("面试常备要点"));
+    }
+
+    /// QA 启用但库文件缺失 → 整段跳过，行为与未启用一致（不 panic、不报错）。
+    #[test]
+    fn qa_file_missing_behaves_like_disabled() {
+        let settings = Settings {
+            resume: "我的简历".into(),
+            qa_library_enabled: true,
+            qa_library_path: "E:\\不存在\\qa_index.json".into(),
+            ..Settings::default()
+        };
+        let prompt = settings.system_prompt_for("随便问");
+        assert_eq!(
+            prompt,
+            settings.system_prompt(),
+            "库文件缺失时应回退全量注入，与 QA 未启用一致"
+        );
+    }
+
+    /// QA 启用 + 档案为空（Some 空档案）→ 仍走状态②（profile 空 + QA 启用），
+    /// 不因一个空档案丢掉 QA 检索退路。
+    #[test]
+    fn empty_profile_with_qa_enabled_uses_qa_path() {
+        use crate::profile::Profile;
+
+        let path = write_qa_index_file(&golden_qa_library());
+        let settings = Settings {
+            resume: "我的简历".into(),
+            profile: Some(Profile::default()),
+            qa_library_enabled: true,
+            qa_library_path: path.to_string_lossy().to_string(),
+            ..Settings::default()
+        };
+        let prompt = settings.system_prompt_for("接口测试的流程");
+        assert!(
+            prompt.contains("面试常备要点"),
+            "空档案 + QA 启用应走 QA 检索路径，而非全量注入：{prompt}"
+        );
+        assert!(!prompt.contains("我的简历"));
     }
 }

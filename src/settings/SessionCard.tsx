@@ -1,8 +1,19 @@
 import { useState } from "react";
 import { safeInvoke } from "../lib/tauri";
 import type { SessionControl } from "./useSessionControl";
+import type { InterviewMode, Settings } from "./types";
 
-type Props = { control: SessionControl };
+type Props = {
+  control: SessionControl;
+  /**
+   * 当前配置表单与字段更新函数（用于「面试模式」分段选择）。
+   *
+   * 这两个是可选 prop：SessionCard 的会话控制/手动提问不依赖配置表单，
+   * 单独渲染（如组件测试只验证状态文案）时可不传，此时不显示模式选择器。
+   */
+  form?: Settings;
+  patch?: (next: Partial<Settings>) => void;
+};
 
 /** 状态中文短名；Dashboard 的 titlebar 与卡片内部共用同一份映射。 */
 export const SESSION_STATE_LABEL: Record<string, string> = {
@@ -14,10 +25,13 @@ export const SESSION_STATE_LABEL: Record<string, string> = {
   error: "启动失败",
 };
 
-export default function SessionCard({ control }: Props) {
+export default function SessionCard({ control, form, patch }: Props) {
   const { state, message, running, busy, busyAction, error, notice, sessionId } = control;
   const listening = state === "listening";
   const connecting = state === "connecting";
+
+  const interviewMode: InterviewMode = form?.interviewMode ?? "video";
+  const showModeSelector = Boolean(form && patch);
 
   // 手动提问：给一条绕开语音识别的兜底路径。
   // 识别不准时用户仍然能拿到答案——模型与流式链路本身是好的（截图问答走
@@ -54,10 +68,53 @@ export default function SessionCard({ control }: Props) {
 
   return (
     <section className="settings-block">
+      {showModeSelector && (
+        <div className="field-group">
+          <p className="field-group-title">面试模式</p>
+          <div className="field">
+            <span className="field-label" id="interview-mode-label">
+              采集方式
+            </span>
+            <div
+              className="segment-bar"
+              role="group"
+              aria-labelledby="interview-mode-label"
+            >
+              <button
+                type="button"
+                className={`segment${interviewMode === "video" ? " active" : ""}`}
+                aria-pressed={interviewMode === "video"}
+                onClick={() => patch?.({ interviewMode: "video" })}
+              >
+                视频面试
+              </button>
+              <button
+                type="button"
+                className={`segment${interviewMode === "phone" ? " active" : ""}`}
+                aria-pressed={interviewMode === "phone"}
+                onClick={() => patch?.({ interviewMode: "phone" })}
+              >
+                电话面试
+              </button>
+            </div>
+            <p className="muted small">
+              {interviewMode === "phone"
+                ? "电话面试：双方声音混在一个麦克风里，靠静默轮换判断这一轮是谁在说。只采集麦克风，不采集系统声。两人同时说话时无法切分；作答过程中对方的追问会被抑制，可随时用下方「手动提问」兜底。"
+                : "视频面试：系统声（对方）与麦克风（我）双通道分开采集，能精确区分谁在说话。需在会议软件外放对方声音。"}
+            </p>
+            <p className="muted small">
+              切换后点「保存全部配置」，**下次开始面试时生效**（当前进行中的会话不变）。
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="field-group">
         <p className="field-group-title">会话控制</p>
         <p className="muted small">
-          开始后面板会启动双通道采集与本地识别，转录和答案实时显示在浮层。
+          开始后面板会启动
+          {interviewMode === "phone" ? "麦克风采集（电话模式单通道）" : "双通道采集"}
+          与本地识别，转录和答案实时显示在浮层。
           快捷键 Ctrl+Shift+R 也可开始 / 结束。
         </p>
 

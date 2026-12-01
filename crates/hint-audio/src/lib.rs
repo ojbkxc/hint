@@ -39,7 +39,7 @@ mod system;
 pub use devices::{list_input_devices, list_output_devices};
 pub use error::{AudioError, Result};
 pub use hint_core::audio::{JointChannel, JointSpeechState, JointSpeechTransition};
-pub use runtime::AudioHandle;
+pub use runtime::{AnsweringHandle, AudioHandle};
 
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,29 @@ pub enum Channel {
     Interviewer,
     /// 麦克风通道（自己）。
     Me,
+}
+
+/// 采集模式。
+///
+/// - **视频**（默认）：双通道采集——系统声（面试官）走 WASAPI loopback，
+///   麦克风（我）走 cpal；两通道物理分离，联合状态机直接判定谁在说。
+/// - **电话**：**单通道**采集。电话面试里双方声音都混在同一个麦克风信号里，
+///   无法物理分离，因此只起麦克风线程、跳过系统声 loopback；单通道的迟滞
+///   检测器喂 [`PhoneTurnTracker`](hint_core::audio::PhoneTurnTracker)，由静默
+///   轮换判定这一轮归谁，`speech-edge` 事件沿用既有 channel/joint 三态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioMode {
+    #[default]
+    Video,
+    Phone,
+}
+
+impl AudioMode {
+    /// 是否为单通道电话模式。
+    pub fn is_phone(self) -> bool {
+        matches!(self, AudioMode::Phone)
+    }
 }
 
 impl Channel {
@@ -81,6 +104,8 @@ pub struct DeviceInfo {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
+    /// 采集模式：视频（双通道）/ 电话（单通道）。默认视频，行为与升级前一致。
+    pub mode: AudioMode,
     /// 麦克风设备 ID；`None` 或空字符串表示默认输入设备。
     pub mic_device: Option<String>,
     /// 系统声输出设备 ID；`None` 或空字符串表示默认 render 端点。
@@ -96,6 +121,7 @@ pub struct AudioConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
+            mode: AudioMode::Video,
             mic_device: None,
             output_device: None,
             target_sample_rate: 16_000,
@@ -223,6 +249,34 @@ mod tests {
         assert_eq!(config.chunk_samples, 512);
         assert!(config.mic_device.is_none());
         assert!(config.output_device.is_none());
+        // 默认视频模式：既有用户的采集行为与升级前一致。
+        assert_eq!(config.mode, AudioMode::Video);
+        assert!(!config.mode.is_phone());
+    }
+
+    #[test]
+    fn audio_mode_serializes_lowercase_and_phone_flag() {
+        assert_eq!(
+            serde_json::to_string(&AudioMode::Video).unwrap(),
+            "\"video\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AudioMode::Phone).unwrap(),
+            "\"phone\""
+        );
+        assert!(AudioMode::Phone.is_phone());
+        assert!(!AudioMode::Video.is_phone());
+    }
+
+    /// 缺 `mode` 字段的老配置仍能反序列化并落到默认 Video。
+    #[test]
+    fn config_without_mode_defaults_to_video() {
+        let config: AudioConfig = serde_json::from_value(serde_json::json!({
+            "targetSampleRate": 16000,
+            "chunkSamples": 512
+        }))
+        .expect("缺 mode 也应解析");
+        assert_eq!(config.mode, AudioMode::Video);
     }
 
     #[test]

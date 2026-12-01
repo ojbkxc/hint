@@ -4,6 +4,18 @@ export type Provider = "openai" | "anthropic" | "gemini";
 export type AnswerStyle = "concise" | "outline";
 export type TriggerMode = "auto" | "manual";
 
+/**
+ * 面试采集模式：视频 / 电话。
+ *
+ * - 视频（默认）：双通道采集——系统声（面试官）+ 麦克风（我）物理分离。
+ * - 电话：单通道采集，双方声音混在一个麦克风里，靠静默轮换判断这一轮归谁。
+ *
+ * 与 Rust 侧 `settings::InterviewMode` 一一对应，小写字面量。
+ */
+export type InterviewMode = "video" | "phone";
+export const INTERVIEW_MODES: InterviewMode[] = ["video", "phone"];
+export const DEFAULT_INTERVIEW_MODE: InterviewMode = "video";
+
 /** 出网代理模式：直连 / 跟随系统 / 手填。 */
 export type ProxyMode = "direct" | "system" | "manual";
 export const PROXY_MODES: ProxyMode[] = ["direct", "system", "manual"];
@@ -60,6 +72,65 @@ export type ProfileRetrieval = {
   matchedIndices: number[];
 };
 
+/** QA 块类型：与 Rust 侧 `QaChunkType` 对应。`checklist` / `header` 是常驻块（固定注入、不检索）。 */
+export type QaChunkType = "qa_pair" | "checklist" | "header";
+
+/** 一个 QA 块：一问一答，或常驻的检查清单 / 整理原则。 */
+export type QaChunk = {
+  docId: string;
+  sourceFile: string;
+  chunkType: QaChunkType;
+  chapterName: string;
+  chapterIndex: number;
+  questionNo: string;
+  questionText: string;
+  answerText: string;
+  themeTags: string[];
+  checklistItems: { key: string; text: string }[];
+};
+
+/** QA 库：一份面试题文档的确定性解析产物（无 LLM 环节）。 */
+export type QaLibrary = {
+  docId: string;
+  sourceFile: string;
+  chunks: QaChunk[];
+};
+
+/** QA 检索预览结果：与 Rust 侧 `QaRetrieval` 对应（常驻 + 命中两段式）。 */
+export type QaRetrieval = {
+  always: string;
+  matched: string;
+  matchedIndices: number[];
+};
+
+/** QA 库摘要（导入 / 保存结果的展示数据）。 */
+export type QaLibrarySummary = {
+  docId: string;
+  sourceFile: string;
+  sourcePath: string;
+  chunkCount: number;
+  qaPairCount: number;
+  checklistCount: number;
+  headerCount: number;
+  alwaysChars: number;
+  totalChars: number;
+};
+
+/** 面试题文件导入结果：摘要 + 解析出的库（表单持有，确认后保存落盘）。 */
+export type QaLibraryImport = {
+  summary: QaLibrarySummary;
+  library: QaLibrary;
+  /** 已落盘的 QA 库相对本次源文件是否过期；null = 没有已落盘的库。 */
+  previousStale: boolean | null;
+};
+
+/** QA 库保存结果。 */
+export type QaLibrarySaved = {
+  summary: QaLibrarySummary;
+  /** 实际写入的 qa_index 文件路径（已回写进配置）。 */
+  path: string;
+};
+
 export type Settings = {
   provider: Provider;
   baseUrl: string;
@@ -70,6 +141,8 @@ export type Settings = {
   materialsChangedAt: number;
   answerStyle: AnswerStyle;
   triggerMode: TriggerMode;
+  /** 面试采集模式：视频（双通道，默认）/ 电话（单通道静默轮换）。下次会话启动生效。 */
+  interviewMode: InterviewMode;
   /** 后端尚未实现时保留空字符串。 */
   micDevice: string;
   outputDevice: string;
@@ -119,6 +192,24 @@ export type Settings = {
    * normalizeSettings 里——保存配置时用整个对象覆盖，丢了它就白整理了。
    */
   profile: Profile | null;
+  /**
+   * QA 题库开关（**默认关**）。
+   *
+   * 关（或库文件缺失/损坏/为空）时不注入任何 QA 段，装配行为与升级前逐字节一致。
+   * 开启后：profile 非空走「header + QA 常驻段 + 相关经历 + 参考问答」分层拼接；
+   * profile 空时用 QA 检索替代全量注入（首字延迟最大单点收益）。
+   */
+  qaLibraryEnabled: boolean;
+  /** QA 库文件（qa_index.json）路径，由后端 `qa_library_save` 写入并回写。空串 = 未导入。 */
+  qaLibraryPath: string;
+  /** QA 检索段（命中问答）字符预算，默认 1000（报告口径 900–1100）。 */
+  qaMatchedBudget: number;
+  /** QA 检索 top-k，默认 5（报告口径 4–5）。 */
+  qaTopK: number;
+  /** QA 检索最小分阈值，默认 0.5：低于该分的块不注入（宁可 0 命中自答）。 */
+  qaMinScore: number;
+  /** 向量检索开关（**v2 预留，默认关**）：v1 是纯关键词检索，此开关当前不改变检索行为。 */
+  qaVectorEnabled: boolean;
   schemaVersion: number;
 };
 
@@ -183,6 +274,67 @@ export const MAX_OVERLAY_FONT_SCALE = 3;
  * 开了反而暴露「在用工具」，所以默认关；需要时用户自己开并先在本地试过。
  */
 export const DEFAULT_OVERLAY_CONTENT_PROTECTED = false;
+
+/**
+ * QA 检索参数默认值与上下限。
+ *
+ * 默认值与 Rust 侧检索内置口径同源（`QA_MATCHED_CHAR_BUDGET` /
+ * `DEFAULT_QA_TOP_K` / `MIN_SCORE`），保证「配置缺省」与「检索内置默认」不漂移；
+ * 归一函数把脏值钳回合法区间，不让非法值进表单、更不让它们进配置。
+ */
+export const DEFAULT_QA_MATCHED_BUDGET = 1000;
+export const MIN_QA_MATCHED_BUDGET = 100;
+export const MAX_QA_MATCHED_BUDGET = 4000;
+
+export const DEFAULT_QA_TOP_K = 5;
+export const MIN_QA_TOP_K = 1;
+export const MAX_QA_TOP_K = 10;
+
+export const DEFAULT_QA_MIN_SCORE = 0.5;
+export const MIN_QA_MIN_SCORE = 0;
+export const MAX_QA_MIN_SCORE = 5;
+
+/** QA 检索段预算归一：非有限数回落默认，越界钳位，小数取整。 */
+export function normalizeQaBudget(raw: unknown): number {
+  const parsed =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && raw.trim() !== ""
+        ? Number(raw)
+        : Number.NaN;
+  if (!Number.isFinite(parsed)) return DEFAULT_QA_MATCHED_BUDGET;
+  return Math.min(
+    MAX_QA_MATCHED_BUDGET,
+    Math.max(MIN_QA_MATCHED_BUDGET, Math.round(parsed)),
+  );
+}
+
+/** QA top-k 归一：非有限数回落默认，越界钳位，小数取整。 */
+export function normalizeQaTopK(raw: unknown): number {
+  const parsed =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && raw.trim() !== ""
+        ? Number(raw)
+        : Number.NaN;
+  if (!Number.isFinite(parsed)) return DEFAULT_QA_TOP_K;
+  return Math.min(
+    MAX_QA_TOP_K,
+    Math.max(MIN_QA_TOP_K, Math.round(parsed)),
+  );
+}
+
+/** QA 最小分阈值归一：非有限数回落默认，越界钳位（保留一位小数以内的精度）。 */
+export function normalizeQaMinScore(raw: unknown): number {
+  const parsed =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && raw.trim() !== ""
+        ? Number(raw)
+        : Number.NaN;
+  if (!Number.isFinite(parsed)) return DEFAULT_QA_MIN_SCORE;
+  return Math.min(MAX_QA_MIN_SCORE, Math.max(MIN_QA_MIN_SCORE, parsed));
+}
 
 /**
  * Base URL 规范化：把用户常见的各种写法统一成后端能直接拼接的形态。
@@ -317,6 +469,7 @@ export const EMPTY_SETTINGS: Settings = {
   materialsChangedAt: 0,
   answerStyle: "concise",
   triggerMode: "auto",
+  interviewMode: DEFAULT_INTERVIEW_MODE,
   micDevice: "",
   outputDevice: "",
   overlayOpacity: DEFAULT_OVERLAY_OPACITY,
@@ -328,6 +481,13 @@ export const EMPTY_SETTINGS: Settings = {
   sttLanguage: DEFAULT_STT_LANGUAGE,
   overlayBounds: null,
   profile: null,
+  // QA 题库默认全关：不启用、无路径，预算/top-k/阈值走检索内置默认，向量开关为 v2 预留。
+  qaLibraryEnabled: false,
+  qaLibraryPath: "",
+  qaMatchedBudget: DEFAULT_QA_MATCHED_BUDGET,
+  qaTopK: DEFAULT_QA_TOP_K,
+  qaMinScore: DEFAULT_QA_MIN_SCORE,
+  qaVectorEnabled: false,
   schemaVersion: 1,
 };
 
@@ -355,6 +515,8 @@ export function normalizeSettings(raw: unknown): Settings {
     materialsChangedAt: stamp("materialsChangedAt", 0),
     answerStyle: value.answerStyle === "outline" ? "outline" : "concise",
     triggerMode: value.triggerMode === "manual" ? "manual" : "auto",
+    // 白名单校验：只认 video / phone，字段缺失（老配置）= 视频，行为与升级前一致。
+    interviewMode: value.interviewMode === "phone" ? "phone" : "video",
     micDevice: str("micDevice"),
     outputDevice: str("outputDevice"),
     overlayOpacity: normalizeOpacity(
@@ -389,6 +551,17 @@ export function normalizeSettings(raw: unknown): Settings {
     ),
     // 同理原样透传：丢了它，保存配置后整理好的档案就没了。
     profile: normalizeProfile(value.profile),
+    // QA 题库字段：默认全关（行为与升级前一致）；预算/top-k/阈值做白名单钳位，
+    // 脏值（字符串脏输入、越界、NaN）一律回落默认，不让非法值进表单与配置。
+    qaLibraryEnabled:
+      (value.qaLibraryEnabled ?? value.qa_library_enabled) === true,
+    qaLibraryPath: str("qaLibraryPath") || str("qa_library_path"),
+    qaMatchedBudget: normalizeQaBudget(
+      value.qaMatchedBudget ?? value.qa_matched_budget,
+    ),
+    qaTopK: normalizeQaTopK(value.qaTopK ?? value.qa_top_k),
+    qaMinScore: normalizeQaMinScore(value.qaMinScore ?? value.qa_min_score),
+    qaVectorEnabled: (value.qaVectorEnabled ?? value.qa_vector_enabled) === true,
   };
 }
 

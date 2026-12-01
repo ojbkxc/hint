@@ -32,6 +32,8 @@ pub(crate) fn start(
     on_error: impl Fn(String) + Send + Sync + 'static,
     on_speech_edge: impl Fn(JointSpeechTransition) + Send + Sync + 'static,
 ) -> Result<AudioHandle> {
+    // 电话模式：只起麦克风线程，跳过 WASAPI loopback（电话面试没有系统声通道）。
+    let is_phone = config.mode.is_phone();
     let runtime = Arc::new(Runtime::new(
         config,
         on_chunk,
@@ -39,6 +41,10 @@ pub(crate) fn start(
         on_error,
         on_speech_edge,
     ));
+
+    if is_phone {
+        return start_phone(runtime);
+    }
 
     let (mic_init_tx, mic_init_rx) = mpsc::channel::<InitResult>();
     let (sys_init_tx, sys_init_rx) = mpsc::channel::<InitResult>();
@@ -140,6 +146,55 @@ pub(crate) fn start(
         handle.stop();
         return Err(AudioError::Device(
             "麦克风与系统声通道均无法启动，请检查系统音频设备与麦克风隐私权限".to_string(),
+        ));
+    }
+
+    Ok(AudioHandle::new(runtime, workers))
+}
+
+/// 电话模式启动：只起麦克风线程，跳过 WASAPI loopback。
+///
+/// 电话面试里双方声音混在同一个麦克风信号里，没有系统声通道可采集。这里只
+/// 起「hint-mic」一个线程，单通道的音频块在 [`Runtime::publish_chunk`] 里走
+/// 静默轮换分支。麦克风打不开就整体失败——单通道模式下没有「另一条通道兜底」，
+/// 打不开就等于什么都听不到，必须明确报错让用户去查设备/权限。
+fn start_phone(runtime: Arc<Runtime>) -> Result<AudioHandle> {
+    let (mic_init_tx, mic_init_rx) = mpsc::channel::<InitResult>();
+
+    let mic_runtime = runtime.clone();
+    let mic_exit_runtime = runtime.clone();
+    let mic_join = thread::Builder::new()
+        .name("hint-mic".to_string())
+        .spawn(move || {
+            let outcome = catch_unwind(AssertUnwindSafe(|| mic::run(mic_runtime, mic_init_tx)));
+            if outcome.is_err() {
+                mic_exit_runtime.error("麦克风采集线程异常退出，引擎停止");
+                mic_exit_runtime.fatal();
+            }
+        })
+        .map_err(|e| AudioError::Backend(format!("无法创建麦克风采集线程：{e}")))?;
+
+    let workers = vec![Worker {
+        name: "hint-mic",
+        id: mic_join.thread().id(),
+        handle: mic_join,
+    }];
+
+    let mic_result = mic_init_rx.recv_timeout(INIT_WAIT);
+    let mic_ok = matches!(&mic_result, Ok(Ok(())));
+    if !mic_ok {
+        runtime.error(match &mic_result {
+            Ok(Err(message)) => format!("麦克风通道启动失败：{message}"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                "麦克风通道异常退出（线程 panic）".to_string()
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => "麦克风通道初始化超时".to_string(),
+            Ok(Ok(())) => "麦克风通道状态异常".to_string(),
+        });
+        let handle = AudioHandle::new(runtime, workers);
+        handle.stop();
+        return Err(AudioError::Device(
+            "电话模式麦克风无法启动，请检查麦克风设备与 Windows 隐私权限".to_string(),
         ));
     }
 

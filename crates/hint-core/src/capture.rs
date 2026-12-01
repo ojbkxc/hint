@@ -456,6 +456,68 @@ mod tests {
         }
     }
 
+    /// 超限文案要能被用户直接读懂：说清两个触发点和补救动作。
+    ///
+    /// ## 为什么需要
+    ///
+    /// `TooLarge` 的文案会直接上屏（`finish_capture` 失败时前端把这条错误显示）。
+    /// 此前没有测试，文案随常量改动时容易退化成一句笼统的「截图失败」，
+    /// 用户不知道该缩选区还是换接口——而正确的提示是**「请缩小选区后重试」**。
+    #[test]
+    fn too_large_message_is_actionable() {
+        let message = too_large_message(1920, 1080);
+        // 说清触发原因与尺寸
+        assert!(
+            message.contains("截图区域过大"),
+            "应说明是截图区域过大，实际：{message}"
+        );
+        assert!(
+            message.contains("1920×1080"),
+            "应带上实际尺寸，实际：{message}"
+        );
+        // 两个限制都在：单边像素 + 编码体积
+        assert!(
+            message.contains("4096"),
+            "应写明单边像素上限，实际：{message}"
+        );
+        assert!(
+            message.contains("4 MiB"),
+            "应写明编码体积上限，实际：{message}"
+        );
+        // 有可操作的补救动作
+        assert!(
+            message.contains("缩小选区"),
+            "应给出可操作的补救动作，实际：{message}"
+        );
+    }
+
+    /// 尺寸超限与编码体积超限，都必须落在 `TooLarge` 并带上尺寸。
+    ///
+    /// ## 为什么需要
+    ///
+    /// 两条判据是**分开**的：尺寸没超不代表编码后体积没超。写错判据（比如只看
+    /// 尺寸、漏了编码体积）不会让任何测试变红，而用户拿到的是「请求被接口拒」
+    /// 而不是本地明确提示。
+    #[test]
+    fn both_size_and_encoded_limits_reject() {
+        // ① 尺寸超限（单边超过 MAX_SIDE）
+        let over_side = capture_region(rect(0, 0, MAX_SIDE + 1, 10));
+        let err = match over_side {
+            Err(CaptureError::TooLarge { width, height }) => (width, height),
+            other => panic!("尺寸超限应报 TooLarge，实际：{other:?}"),
+        };
+        assert_eq!(err.0, MAX_SIDE + 1);
+
+        // ② 编码体积超限（`check_encoded_size` 的判据）
+        let over_encoded = encode::check_encoded_size(MAX_BASE64_BYTES + 1, rect(0, 0, 100, 100));
+        assert!(
+            matches!(over_encoded, Err(CaptureError::TooLarge { .. })),
+            "编码体积超限应报 TooLarge，实际：{over_encoded:?}"
+        );
+        // 边界：正好等于上限要放行（判据是 >，不是 >=）
+        assert!(encode::check_encoded_size(MAX_BASE64_BYTES, rect(0, 0, 100, 100)).is_ok());
+    }
+
     #[test]
     fn normalize_keeps_css_rect_at_dpr_one() {
         let region = normalize_region(100.0, 200.0, 300.0, 150.0, 1.0);

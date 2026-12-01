@@ -19,6 +19,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 import SessionCard, { SESSION_STATE_LABEL } from "./SessionCard";
 import type { SessionControl } from "./useSessionControl";
+import { EMPTY_SETTINGS, type Settings } from "./types";
 
 function makeControl(overrides: Partial<SessionControl> = {}): SessionControl {
   const start = vi.fn();
@@ -245,5 +246,83 @@ describe("SessionCard —— 手动提问（绕开语音识别的兜底）", () 
     // 按钮在空白输入时是禁用的，直接回车也应被前端拦住
     await user.type(input, "{Enter}");
     expect(askCalls()).toHaveLength(0);
+  });
+});
+
+describe("SessionCard —— 面试模式（视频/电话）", () => {
+  function makeForm(overrides: Partial<Settings> = {}): Settings {
+    return { ...EMPTY_SETTINGS, ...overrides };
+  }
+
+  it("不传 form/patch 时不渲染模式选择器（组件测试只验状态文案的场景）", () => {
+    render(<SessionCard control={makeControl()} />);
+    expect(screen.queryByText("面试模式")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "电话面试" })).not.toBeInTheDocument();
+  });
+
+  it("传了 form/patch：显示两个分段按钮，当前模式高亮", () => {
+    render(
+      <SessionCard
+        control={makeControl()}
+        form={makeForm({ interviewMode: "video" })}
+        patch={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("面试模式")).toBeInTheDocument();
+    const video = screen.getByRole("button", { name: "视频面试" });
+    const phone = screen.getByRole("button", { name: "电话面试" });
+    // 视频为当前模式：aria-pressed 为真、带 active。
+    expect(video).toHaveAttribute("aria-pressed", "true");
+    expect(phone).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("点击「电话面试」用 patch 切换 interviewMode", async () => {
+    const user = userEvent.setup();
+    const patch = vi.fn();
+    render(
+      <SessionCard
+        control={makeControl()}
+        form={makeForm({ interviewMode: "video" })}
+        patch={patch}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "电话面试" }));
+    expect(patch).toHaveBeenCalledWith({ interviewMode: "phone" });
+  });
+
+  it("电话模式下说明文案改为单通道、并提示已知限制", () => {
+    render(
+      <SessionCard
+        control={makeControl()}
+        form={makeForm({ interviewMode: "phone" })}
+        patch={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "电话面试" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByText(/双方声音混在一个麦克风里/)).toBeInTheDocument();
+    expect(screen.getByText(/只采集麦克风/)).toBeInTheDocument();
+  });
+
+  it("会话说明按模式区分单/双通道", () => {
+    const { unmount } = render(
+      <SessionCard
+        control={makeControl()}
+        form={makeForm({ interviewMode: "video" })}
+        patch={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/双通道采集/)).toBeInTheDocument();
+    unmount();
+    render(
+      <SessionCard
+        control={makeControl()}
+        form={makeForm({ interviewMode: "phone" })}
+        patch={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/电话模式单通道/)).toBeInTheDocument();
   });
 });
