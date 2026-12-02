@@ -2380,6 +2380,9 @@ async fn capture_answer_task(
 /// 图里根本没有的东西。
 fn build_capture_system_prompt(settings: &Settings) -> String {
     let style = match settings.answer_style {
+        AnswerStyle::Pointed => {
+            "分点口语。按 1. 2. 3. 分条，每条一到两句、像真人当场说话；简单题一两句讲完不分条。"
+        }
         AnswerStyle::Concise => {
             "口语短答，像当面说话。默认 150 字以内；题目要求「讲流程 / 逐条解释」时"
         }
@@ -2716,9 +2719,14 @@ mod tests {
         }
     }
 
-    /// 两种回答风格都要落进提示词，否则用户在设置页切换对截图不生效。
+    /// 三种回答风格都要落进提示词，否则用户在设置页切换对截图不生效。
     #[test]
     fn capture_prompt_follows_answer_style() {
+        let pointed = Settings {
+            answer_style: AnswerStyle::Pointed,
+            ..Default::default()
+        };
+        assert!(build_capture_system_prompt(&pointed).contains("分点口语"));
         let concise = Settings {
             answer_style: AnswerStyle::Concise,
             ..Default::default()
