@@ -439,14 +439,15 @@ pub async fn download_installer(
         return Err(format!("下载安装包失败：HTTP {}", response.status()));
     }
     // 服务端若声明了 Content-Length，先按它预判，省得白写一遍再删。
-    if let Some(len) = response.content_length() {
-        if len > MAX_INSTALLER_BYTES {
-            return Err(format!(
-                "安装包大小 {} MB 超出上限（{} MB），已拒绝下载",
-                len / 1024 / 1024,
-                MAX_INSTALLER_BYTES / 1024 / 1024
-            ));
-        }
+    if let Some(len) = response
+        .content_length()
+        .filter(|len| *len > MAX_INSTALLER_BYTES)
+    {
+        return Err(format!(
+            "安装包大小 {} MB 超出上限（{} MB），已拒绝下载",
+            len / 1024 / 1024,
+            MAX_INSTALLER_BYTES / 1024 / 1024
+        ));
     }
 
     if let Some(dir) = dest.parent() {
