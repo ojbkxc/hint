@@ -118,6 +118,24 @@ describe("normalizeSettings", () => {
     expect(settings.micDevice).toBe("");
   });
 
+  it("overlayContentProtected 缺字段回落默认值 false（与 EMPTY_SETTINGS 一致）", () => {
+    // 旧实现用 `!== false`：缺字段（老配置）被当成 true，与默认值自相矛盾。
+    expect(normalizeSettings({}).overlayContentProtected).toBe(
+      DEFAULT_OVERLAY_CONTENT_PROTECTED,
+    );
+    expect(normalizeSettings({}).overlayContentProtected).toBe(false);
+    // 只有显式 true（驼峰或蛇形）才开启。
+    expect(
+      normalizeSettings({ overlayContentProtected: true }).overlayContentProtected,
+    ).toBe(true);
+    expect(
+      normalizeSettings({ overlay_content_protected: true }).overlayContentProtected,
+    ).toBe(true);
+    expect(
+      normalizeSettings({ overlayContentProtected: "yes" }).overlayContentProtected,
+    ).toBe(false);
+  });
+
   it("合法字段全部透传", () => {
     const settings = normalizeSettings({
       provider: "anthropic",

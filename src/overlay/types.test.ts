@@ -1,5 +1,21 @@
 import { describe, expect, it } from "vitest";
-import { HINT_EVENTS } from "./types";
+import { HINT_EVENTS, isSessionActive } from "./types";
+
+describe("isSessionActive 活跃态判据", () => {
+  it("listening / ready / connected 是活跃态", () => {
+    for (const state of ["listening", "ready", "connected"]) {
+      expect(isSessionActive(state)).toBe(true);
+    }
+  });
+
+  it("idle / connecting / error / 未知值不是活跃态", () => {
+    // connecting 是启动中的过渡态：由调用方决定要不要算进「结束按钮」，
+    // 但引擎尚未就绪，手动提问等能力不应据此开启。
+    for (const state of ["idle", "connecting", "error", "weird"]) {
+      expect(isSessionActive(state)).toBe(false);
+    }
+  });
+});
 
 describe("HINT_EVENTS 事件契约", () => {
   it("与 integrator 对齐的全部事件名都在，且为 hint:// 前缀", () => {

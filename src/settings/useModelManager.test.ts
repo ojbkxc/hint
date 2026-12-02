@@ -324,6 +324,33 @@ describe("useModelManager —— cancel", () => {
     vi.useRealTimers();
   });
 
+  it("卸载时清掉延迟回读的定时器（不再发 model_status）", async () => {
+    // 定时器泄漏：卸载后 1500ms 还会触发一次 refresh（虽然 disposed 拦住了
+    // setState，但命令本身不该再发）。
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let statusCalls = 0;
+    backend.state.handler = (command) => {
+      if (command === "cancel_prepare") return Promise.resolve(true);
+      statusCalls += 1;
+      return Promise.resolve({ phase: "downloading", completedBytes: 1 });
+    };
+    const { result, unmount } = renderHook(() => useModelManager());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await result.current.cancel();
+    });
+    const before = statusCalls;
+
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(statusCalls).toBe(before);
+    vi.useRealTimers();
+  });
+
   it("后端返回 false 表示当前没有下载在进行", async () => {
     backend.state.handler = (command) => {
       if (command === "cancel_prepare") return Promise.resolve(false);

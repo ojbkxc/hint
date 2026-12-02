@@ -531,3 +531,138 @@ describe("useSessions —— 删除全部", () => {
     expect(result.current.sessions.map((s) => s.id)).toEqual(["1"]);
   });
 });
+describe("useSessions —— 搜索（错误隔离与自愈）", () => {
+  it("搜索成功：按命中 id 过滤列表，错误态保持为空", async () => {
+    backend.state.handler = (command) => {
+      if (command === "list_sessions") return Promise.resolve(sessionsPayload(["1", "2", "3"]));
+      if (command === "search_sessions") return Promise.resolve(["2"]);
+      return Promise.resolve(null);
+    };
+    const { result } = renderHook(() => useSessions(false));
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    act(() => {
+      result.current.setQuery("  kafka  ");
+    });
+    await waitFor(() => {
+      expect(result.current.sessions.map((s) => s.id)).toEqual(["2"]);
+    });
+    expect(result.current.isSearching).toBe(true);
+    expect(result.current.searchError).toBe("");
+    expect(result.current.error).toBe("");
+    // 传给后端的是 trim 后的词，不是原始输入。
+    expect(lastArgsOf("search_sessions")).toEqual({ query: "kafka" });
+  });
+
+  it("搜索失败：错误进 searchError，不写列表 error、列表照常可见", async () => {
+    // 旧实现把搜索失败写进列表共用的 error：SessionReview 见到 error 就只渲染
+    // 错误、把整个列表藏起来——用户搜错一个词就把可翻的会话全丢了。
+    backend.state.handler = (command) => {
+      if (command === "list_sessions") return Promise.resolve(sessionsPayload(["1", "2"]));
+      if (command === "search_sessions") return Promise.reject("索引损坏");
+      return Promise.resolve(null);
+    };
+    const { result } = renderHook(() => useSessions(false));
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    act(() => {
+      result.current.setQuery("kafka");
+    });
+    await waitFor(() => {
+      expect(result.current.searchError).toBe("搜索失败：索引损坏");
+    });
+    expect(result.current.error).toBe("");
+    expect(result.current.sessions.map((s) => s.id)).toEqual(["1", "2"]);
+    expect(result.current.isSearching).toBe(false);
+  });
+
+  it("后续搜索成功会清掉上一次的失败提示", async () => {
+    let fail = true;
+    backend.state.handler = (command) => {
+      if (command === "list_sessions") return Promise.resolve(sessionsPayload(["1", "2"]));
+      if (command === "search_sessions") {
+        return fail ? Promise.reject("索引损坏") : Promise.resolve(["1"]);
+      }
+      return Promise.resolve(null);
+    };
+    const { result } = renderHook(() => useSessions(false));
+    await act(async () => {
+      await result.current.refresh();
+    });
+    act(() => {
+      result.current.setQuery("kafka");
+    });
+    await waitFor(() => {
+      expect(result.current.searchError).not.toBe("");
+    });
+
+    fail = false;
+    act(() => {
+      result.current.setQuery("kafka 消息");
+    });
+    await waitFor(() => {
+      expect(result.current.sessions.map((s) => s.id)).toEqual(["1"]);
+    });
+    expect(result.current.searchError).toBe("");
+  });
+
+  it("刷新会重跑搜索：失败后点刷新自动恢复命中集合", async () => {
+    let searchCalls = 0;
+    backend.state.handler = (command) => {
+      if (command === "list_sessions") return Promise.resolve(sessionsPayload(["1", "2"]));
+      if (command === "search_sessions") {
+        searchCalls += 1;
+        return searchCalls === 1 ? Promise.reject("索引损坏") : Promise.resolve(["2"]);
+      }
+      return Promise.resolve(null);
+    };
+    const { result } = renderHook(() => useSessions(false));
+    await act(async () => {
+      await result.current.refresh();
+    });
+    act(() => {
+      result.current.setQuery("kafka");
+    });
+    await waitFor(() => {
+      expect(result.current.searchError).not.toBe("");
+    });
+
+    await act(async () => {
+      await result.current.refresh();
+    });
+    await waitFor(() => {
+      expect(result.current.sessions.map((s) => s.id)).toEqual(["2"]);
+    });
+    expect(result.current.searchError).toBe("");
+    expect(result.current.isSearching).toBe(true);
+  });
+
+  it("清空搜索词：命中集合与失败提示一起清空", async () => {
+    backend.state.handler = (command) => {
+      if (command === "list_sessions") return Promise.resolve(sessionsPayload(["1"]));
+      if (command === "search_sessions") return Promise.reject("索引损坏");
+      return Promise.resolve(null);
+    };
+    const { result } = renderHook(() => useSessions(false));
+    await act(async () => {
+      await result.current.refresh();
+    });
+    act(() => {
+      result.current.setQuery("kafka");
+    });
+    await waitFor(() => {
+      expect(result.current.searchError).not.toBe("");
+    });
+
+    act(() => {
+      result.current.setQuery("");
+    });
+    expect(result.current.searchError).toBe("");
+    expect(result.current.isSearching).toBe(false);
+    expect(result.current.sessions.map((s) => s.id)).toEqual(["1"]);
+  });
+});

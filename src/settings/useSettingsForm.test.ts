@@ -195,6 +195,24 @@ describe("useSettingsForm —— Key 状态跟随协议", () => {
     await flush();
     expect(result.current.models).toEqual([]);
   });
+  it("Base URL 的实质内容没变（只多一个尾斜杠）时不清空模型列表", async () => {
+    // 逐字输入 / 补尾斜杠不应作废模型列表：规范化后相同就算没变。
+    route("fetch_models", () => ["model-a"]);
+    const { result } = await mount();
+    await act(async () => {
+      await result.current.loadModels();
+    });
+    const before = result.current.models;
+
+    act(() => {
+      result.current.patch({ baseUrl: "https://api.deepseek.com/v1/" });
+    });
+    await flush();
+
+    expect(result.current.models).toEqual(["model-a"]);
+    // 连数组引用都不该换（换了就说明白白触发了一次全量重渲染）。
+    expect(result.current.models).toBe(before);
+  });
 });
 
 describe("useSettingsForm —— patch", () => {
@@ -775,36 +793,20 @@ describe("useSettingsForm —— loadDevices", () => {
   });
 });
 
-describe("useSettingsForm —— 配置文件损坏提示", () => {
-  it("后端报告配置损坏时把备份文件名带出来", async () => {
-    // 损坏意味着简历/项目/接口配置全部回到默认值，用户必须被告知。
-    // 用主动拉取而不是等事件：后端 setup 里发 notice 时前端 listen 还没注册，
-    // 事件不缓存会直接丢（真机验证时就是「日志有、界面没有」）。
-    route("config_corruption_notice", () => "settings.json.bad");
-    const { result } = await mount();
-
-    expect(result.current.settingsCorrupted).toBe("settings.json.bad");
-  });
-
-  it("没损坏时是空字符串（不误报）", async () => {
-    route("config_corruption_notice", () => null);
-    const { result } = await mount();
-
-    expect(result.current.settingsCorrupted).toBe("");
-  });
-
-  it("拉取损坏信息失败不影响配置加载", async () => {
-    route("config_corruption_notice", () => Promise.reject("boom"));
+describe("useSettingsForm —— 配置损坏提示的调用收敛", () => {
+  it("hook 不再拉 config_corruption_notice（由 Dashboard 统一拉一次）", async () => {
+    // 旧实现：Dashboard 与 useSettingsForm 各拉一次，且 hook 返回的
+    // settingsCorrupted 没有任何消费方——启动时白调两次、状态永远是死值。
     route("get_settings", () => ({ provider: "openai", model: "m1" }));
-    route("has_api_key", () => true);
     const { result } = await mount();
 
-    // 主流程照样跑完：配置读到了、loaded 为 true。
-    expect(result.current.form.model).toBe("m1");
-    expect(result.current.settingsCorrupted).toBe("");
     expect(result.current.loaded).toBe(true);
+    expect(result.current.form.model).toBe("m1");
+    expect(callsTo("config_corruption_notice")).toHaveLength(0);
   });
+});
 
+describe("useSettingsForm —— 会话进行中保存的提示", () => {
   /**
    * 会话进行中保存配置：提示里必须说明「本场不生效」。
    *

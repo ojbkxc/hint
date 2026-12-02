@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isRecord, pickText } from "../lib/data";
 import { safeInvoke, safeListen, type InvokeResult } from "../lib/tauri";
-import type { SessionState } from "../overlay/types";
+import { isSessionActive, type SessionState } from "../overlay/types";
 
 const STATUS_EVENT = "hint://status";
 
@@ -33,8 +33,6 @@ export type SessionControl = {
   start: () => void;
   stop: () => void;
 };
-
-const ACTIVE_STATES = new Set(["connecting", "listening"]);
 
 /**
  * 面试会话控制。状态全部来自 hint://status 事件；
@@ -136,7 +134,10 @@ export function useSessionControl(): SessionControl {
     setNotice("会话已结束，可在「会话复盘」里回看转录与问答。");
   }, []);
 
-  const running = ACTIVE_STATES.has(status.state);
+  // 活跃态判定走共享的 isSessionActive（与浮层同一份集合）；
+  // connecting 是启动中的过渡态：按钮同样该显示「结束」，所以显式算进来。
+  const running =
+    isSessionActive(status.state) || status.state === "connecting";
   const busy = busyAction !== "";
 
   return {

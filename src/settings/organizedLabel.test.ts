@@ -1,22 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { organizedLabel } from "./ProfileCard";
 
 /**
- * 复刻 ProfileCard 里的 organizedLabel 判据。
+ * 直接测 ProfileCard 里导出的真函数（不再复刻实现）。
  *
- * 为什么单测这个纯函数：`organizedAt` 的语义有两处容易被写错——
+ * `organizedAt` 的语义有两处容易被写错——
  * 1. **0 表示「未知」而不是「1970 年」**（旧档案没有该字段时前端归一成 0）；
  * 2. 未来的时间戳（时钟回拨 / 手改配置）不该显示成「-1 天前」。
+ *
+ * 复刻实现的问题是：改了源码、忘了改副本，测试仍然全绿。
  */
-function organizedLabel(organizedAt: number, now = Date.now()): string {
-  if (!Number.isFinite(organizedAt) || organizedAt <= 0) return "";
-  const when = new Date(organizedAt);
-  if (Number.isNaN(when.getTime())) return "";
-  const days = Math.floor((now - organizedAt) / 86_400_000);
-  const stamp = `${when.getFullYear()}-${String(when.getMonth() + 1).padStart(2, "0")}-${String(when.getDate()).padStart(2, "0")}`;
-  if (days <= 0) return `上次整理于今天（${stamp}）`;
-  if (days === 1) return `上次整理于昨天（${stamp}）`;
-  return `上次整理于 ${days} 天前（${stamp}）`;
-}
 
 const DAY = 86_400_000;
 

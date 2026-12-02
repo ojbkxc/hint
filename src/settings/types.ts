@@ -525,8 +525,11 @@ export function normalizeSettings(raw: unknown): Settings {
     overlayFontScale: normalizeFontScale(
       value.overlayFontScale ?? value.overlay_font_scale,
     ),
+    // 白名单校验：只有显式 true 才开启。缺字段（老配置）回落默认值 false，
+    // 与 DEFAULT_OVERLAY_CONTENT_PROTECTED / EMPTY_SETTINGS 保持一致——
+    // 旧写法 `!== false` 会把「缺字段」当成 true，与默认值自相矛盾。
     overlayContentProtected:
-      (value.overlayContentProtected ?? value.overlay_content_protected) !== false,
+      (value.overlayContentProtected ?? value.overlay_content_protected) === true,
     // 主题字段缺失（老配置）= 浅色，与升级前的观感一致。
     theme: normalizeTheme(value.theme),
     // 默认跟随系统：装了代理软件的机器不用手动配就能连上。

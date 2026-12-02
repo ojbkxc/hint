@@ -310,6 +310,11 @@ describe("Overlay —— 后端提示 toast", () => {
     const toast = await screen.findByRole("status");
     expect(toast).toHaveTextContent("模型已就绪");
     expect(toast).toHaveClass("toast-info");
+    // role/aria-live 在容器上（放 button 上会覆盖 button 语义），
+    // 关闭提示由内层按钮承担键盘操作。
+    expect(toast.tagName).toBe("DIV");
+    expect(toast).toHaveAttribute("aria-live", "polite");
+    expect(screen.getByRole("button", { name: "模型已就绪" })).toBeInTheDocument();
   });
 
   it("notice level=error 走 role=alert 与 toast-error", async () => {
@@ -318,6 +323,8 @@ describe("Overlay —— 后端提示 toast", () => {
     const toast = await screen.findByRole("alert");
     expect(toast).toHaveTextContent("热键注册失败");
     expect(toast).toHaveClass("toast-error");
+    expect(toast.tagName).toBe("DIV");
+    expect(toast).toHaveAttribute("aria-live", "assertive");
   });
 
   it("空 message 的 notice 不弹 toast", async () => {

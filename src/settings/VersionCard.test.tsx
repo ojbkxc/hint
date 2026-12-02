@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -66,6 +66,21 @@ function commandsCalled() {
   return backend.calls.map((call) => call.command);
 }
 
+/**
+ * 手动控制 resolve 时机的 promise。
+ *
+ * 不用 setTimeout(20ms) 制造「检查中 / 下载中」的中间态：真实定时器在 CI
+ * 高负载时可能先于断言落定（flake），而 deferred 让中间态一直保持到我们
+ * 主动 resolve 为止。
+ */
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 describe("VersionCard —— 版本号显示", () => {
   it("版本号来自 app_version 命令，不硬编码", async () => {
     // 用一个前端不可能硬编码的探测值：卡片若写死了版本号，这里必然显示不出来。
@@ -96,15 +111,18 @@ describe("VersionCard —— 检查更新四态", () => {
 
   it("检查中显示「检查中…」并禁用按钮，无更新时给出结论", async () => {
     const user = userEvent.setup();
-    // 延迟一拍：否则点击后界面瞬间跳到终态，测不到「检查中」阶段。
-    backend.state.checkResult = () =>
-      new Promise((resolve) => setTimeout(() => resolve(null), 20));
+    // 用可控 deferred 钉住「检查中」阶段，不依赖真实定时器。
+    const pendingCheck = deferred<unknown>();
+    backend.state.checkResult = () => pendingCheck.promise;
     render(<VersionCard />);
     await screen.findByText("v1.1.121");
 
     await user.click(screen.getByRole("button", { name: "检查更新" }));
     expect(screen.getByRole("button", { name: "检查中…" })).toBeDisabled();
 
+    await act(async () => {
+      pendingCheck.resolve(null);
+    });
     await waitFor(() => expect(screen.getByText("已是最新版本。")).toBeInTheDocument());
     expect(screen.getByRole("button", { name: "检查更新" })).toBeEnabled();
   });
@@ -146,8 +164,9 @@ describe("VersionCard —— 跳转更新", () => {
   it("点「更新」依次调用下载与安装，参数按契约传递，期间检查按钮禁用", async () => {
     const user = userEvent.setup();
     backend.state.checkResult = UPDATE;
-    backend.state.downloadResult = () =>
-      new Promise((resolve) => setTimeout(() => resolve("/tmp/setup.exe"), 20));
+    // 下载也用 deferred 钉住中间态，避免真实定时器在慢机器上先落定。
+    const pendingDownload = deferred<string>();
+    backend.state.downloadResult = () => pendingDownload.promise;
     render(<VersionCard />);
     await screen.findByText("v1.1.121");
 
@@ -159,10 +178,15 @@ describe("VersionCard —— 跳转更新", () => {
     );
 
     await user.click(screen.getByRole("button", { name: "更新到 v1.1.130" }));
-    // 下载未落定前：更新流程进行中，检查按钮不能再点。
+    // 下载未落定前：更新流程进行中，检查按钮不能再点，更新按钮显示「下载中…」。
     expect(screen.getByRole("button", { name: "检查更新" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "下载中…" })).toBeDisabled();
+    expect(commandsCalled()).toContain("download_update");
+    expect(commandsCalled()).not.toContain("install_update");
 
-    await waitFor(() => expect(commandsCalled()).toContain("download_update"));
+    await act(async () => {
+      pendingDownload.resolve("/tmp/setup.exe");
+    });
     await waitFor(() => expect(commandsCalled()).toContain("install_update"));
 
     const downloadCall = backend.calls.find((call) => call.command === "download_update");

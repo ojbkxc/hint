@@ -3230,3 +3230,46 @@ button.mini.ghost {
 .placeholder.slow-hint {
   color: var(--overlay-warn-text, #e8b84b);
 }
+/* ---------- 可访问性：提示条内层关闭按钮 ---------- */
+
+/* banner / toast 的 role 与 aria-live 挂在容器上（放在 button 上会覆盖
+   button 语义）。内层按钮只承担「可聚焦、可回车关闭」的职责，外观与
+   原来的整条提示一致。 */
+.dashboard-banner-dismiss,
+.overlay-toast-dismiss {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: normal;
+  word-break: break-word;
+  cursor: pointer;
+}
+
+/* 键盘用户需要看得见焦点：整条提示给一个内描边。 */
+.dashboard-banner-dismiss:focus-visible,
+.overlay-toast-dismiss:focus-visible {
+  outline: 2px solid var(--accent, #3b82f6);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* ---------- 可访问性：尊重「减少动态效果」系统偏好 ---------- */
+
+/* 浮层里有脉冲点、进度条、滑入动画；用户开启系统级「减少动态效果」时
+   全部压到接近 0（保留状态变化，去掉位移/缩放/循环动画）。 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

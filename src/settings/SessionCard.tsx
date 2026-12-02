@@ -103,7 +103,7 @@ export default function SessionCard({ control, form, patch }: Props) {
                 : "视频面试：系统声（对方）与麦克风（我）双通道分开采集，能精确区分谁在说话。需在会议软件外放对方声音。"}
             </p>
             <p className="muted small">
-              切换后点「保存全部配置」，**下次开始面试时生效**（当前进行中的会话不变）。
+              切换后点「保存全部配置」，下次开始面试时生效（当前进行中的会话不变）。
             </p>
           </div>
         </div>

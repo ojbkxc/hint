@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useState, type ReactNode } from "react";
 import BehaviorCard from "./settings/BehaviorCard";
 import DevicesCard from "./settings/DevicesCard";
 import ModelCard from "./settings/ModelCard";
@@ -72,6 +72,171 @@ const SECTION_LABEL: Record<SectionId, string> = {
   behavior: "回答行为",
   save: "保存与日志",
 };
+
+/**
+ * 设置区块的渲染隔离。
+ *
+ * 八个区块常挂载（hidden 收起）以保留各自本地状态，但表单状态在 Dashboard
+ * 顶层——任意一个输入框每击键都会让 Dashboard 重渲染，未 memo 的卡片会跟着
+ * 全量重渲染（ProfileCard 的 25k 字 textarea、QA 参数表、设备下拉…）。
+ *
+ * 这里按卡片实际读取的字段做浅比较：只有自己关心的字段变了才重渲染。
+ * 函数类 props（patch / 回调）不参与比较——它们的语义由 useCallback 或
+ * 「只读当前传入字段」的闭包保证，且对应状态字段本身都在比较集合里。
+ */
+function sameSettingsFields(
+  a: Settings,
+  b: Settings,
+  fields: ReadonlyArray<keyof Settings>,
+): boolean {
+  return fields.every((field) => a[field] === b[field]);
+}
+
+const MemoModelCard = memo(ModelCard, (prev, next) =>
+  prev.apiKey === next.apiKey &&
+  prev.keySaved === next.keySaved &&
+  prev.busy === next.busy &&
+  prev.action === next.action &&
+  prev.answer === next.answer &&
+  prev.models === next.models &&
+  sameSettingsFields(prev.form, next.form, ["provider", "baseUrl", "model"]),
+);
+
+const MemoModelDownloadCard = memo(ModelDownloadCard, (prev, next) =>
+  prev.view === next.view && prev.busy === next.busy && prev.notice === next.notice,
+);
+
+const MemoSessionCard = memo(SessionCard, (prev, next) =>
+  prev.control.state === next.control.state &&
+  prev.control.message === next.control.message &&
+  prev.control.running === next.control.running &&
+  prev.control.busy === next.control.busy &&
+  prev.control.busyAction === next.control.busyAction &&
+  prev.control.error === next.control.error &&
+  prev.control.notice === next.control.notice &&
+  prev.control.sessionId === next.control.sessionId &&
+  prev.form?.interviewMode === next.form?.interviewMode,
+);
+
+const MemoDevicesCard = memo(DevicesCard, (prev, next) =>
+  prev.loaded === next.loaded &&
+  prev.form.micDevice === next.form.micDevice &&
+  prev.form.outputDevice === next.form.outputDevice,
+);
+
+const MemoProfileCard = memo(ProfileCard, (prev, next) =>
+  prev.form.resume === next.form.resume &&
+  prev.form.projects === next.form.projects &&
+  prev.form.profile === next.form.profile &&
+  prev.form.materialsChangedAt === next.form.materialsChangedAt,
+);
+
+const MemoQaLibraryCard = memo(QaLibraryCard, (prev, next) =>
+  prev.form.qaLibraryEnabled === next.form.qaLibraryEnabled &&
+  prev.form.qaLibraryPath === next.form.qaLibraryPath &&
+  prev.form.qaMatchedBudget === next.form.qaMatchedBudget &&
+  prev.form.qaTopK === next.form.qaTopK &&
+  prev.form.qaMinScore === next.form.qaMinScore &&
+  prev.form.qaVectorEnabled === next.form.qaVectorEnabled,
+);
+
+const MemoBehaviorCard = memo(BehaviorCard, (prev, next) =>
+  sameSettingsFields(prev.form, next.form, [
+    "answerStyle",
+    "triggerMode",
+    "theme",
+    "overlayOpacity",
+    "overlayFontScale",
+    "overlayContentProtected",
+    "proxyMode",
+    "proxyUrl",
+  ]),
+);
+
+/** 「保存与日志」区块：内容静态，只有自检状态会变。 */
+const SaveSection = memo(function SaveSection({
+  doctorText,
+  doctorBusy,
+  onRunDoctor,
+  onCleanLegacy,
+}: {
+  doctorText: string;
+  doctorBusy: boolean;
+  onRunDoctor: () => void;
+  onCleanLegacy: () => void;
+}) {
+  return (
+    <div className="settings-block">
+      <div className="field-group">
+        <p className="field-group-title">保存范围</p>
+        <p className="muted small">
+          模型接口、语音模型、面试会话、设备、简历与项目资料、回答行为都写在同一份配置里：
+          点下方固定栏的「保存全部配置」一次性落盘，没有逐项保存。改动未落盘时界面不给提示，
+          切换区块也不会丢，关闭窗口前记得保存。
+        </p>
+        <p className="muted small">
+          <strong>会话进行中保存的配置，要到下一次「开始面试」才生效。</strong>
+          会话启动时会把配置取一份快照：面试中途换模型、换设备、改提示词都不会影响
+          当前这场（避免正在作答时接口突然变了，答案风格前后不一致）。浮层的
+          不透明度、字号与主题例外——它们是即时生效的。
+        </p>
+      </div>
+      <VersionCard />
+      <div className="field-group">
+        <p className="field-group-title">环境自检</p>
+        <p className="muted small">
+          跑一次本地诊断，把版本、语音模型、配置、会话数据库、音频设备与
+          日志尾部的告警汇总出来。和命令行 `--doctor` 的报告内容完全一致。
+          遇到问题时把这段贴出来，比截图更容易定位。
+        </p>
+        <div className="action-row">
+          <button
+            type="button"
+            className="secondary"
+            onClick={onRunDoctor}
+            disabled={doctorBusy}
+          >
+            {doctorBusy ? "自检中…" : "运行环境自检"}
+          </button>
+          {/* 自检报告提到旧模型目录时才给这个动作：诊断发现问题
+              却不提供动作，等于把活推回给用户。 */}
+          {doctorText.includes("旧模型目录") && (
+            <button
+              type="button"
+              className="ghost"
+              onClick={onCleanLegacy}
+            >
+              清理旧模型目录
+            </button>
+          )}
+        </div>
+        {doctorText && (
+          <pre
+            className="settings-mono doctor-output"
+            aria-label="环境自检结果"
+          >
+            {doctorText}
+          </pre>
+        )}
+      </div>
+
+      <div className="field-group">
+        <p className="field-group-title">日志</p>
+        <div className="settings-kv">
+          <span className="settings-kv-key">日志文件</span>
+          <span className="settings-kv-val">
+            <code className="settings-mono">logs\hint.log</code>
+          </span>
+          <span className="settings-kv-key">打开方式</span>
+          <span className="settings-kv-val">下方固定栏的按钮，无需找到目录</span>
+        </div>
+        <p className="muted small">
+          遇到问题时把该文件末尾的报错贴给开发者，比截图更容易定位。
+        </p>
+      </div>
+    </div>
+  );
+});
 
 /**
  * 顶部提示条。
@@ -508,16 +673,23 @@ export default function Dashboard() {
       )}
 
       {banner && (
-        <button
-          type="button"
+        <div
+          className={`dashboard-banner banner-${banner.level}`}
           role="status"
           aria-live={banner.level === "error" ? "assertive" : "polite"}
-          className={`dashboard-banner banner-${banner.level}`}
           onClick={() => setBanner(null)}
-          title="点击关闭"
         >
-          {banner.message}
-        </button>
+          {/* role/aria-live 放在容器上：放在 button 上会覆盖 button 语义，
+              读屏软件会把「按钮」读成「状态」。可键盘关闭的是里面这个按钮。 */}
+          <button
+            type="button"
+            className="dashboard-banner-dismiss"
+            onClick={() => setBanner(null)}
+            title="点击关闭"
+          >
+            {banner.message}
+          </button>
+        </div>
       )}
 
       <nav className="tab-bar" role="tablist" aria-label="主功能">
@@ -611,7 +783,7 @@ export default function Dashboard() {
 
                 <div className="settings-body">
                   <div className="settings-section" id="section-model" hidden={section !== "model"}>
-                    <ModelCard
+                    <MemoModelCard
                       form={form.form}
                       apiKey={form.apiKey}
                       keySaved={form.keySaved}
@@ -627,14 +799,14 @@ export default function Dashboard() {
                   </div>
 
                   <div className="settings-section" id="section-voice" hidden={section !== "voice"}>
-                    <ModelDownloadCard
+                    <MemoModelDownloadCard
                       view={model.view}
                       busy={model.busy}
                       notice={model.notice}
-                      onDownload={() => void model.download()}
-                      onCancel={() => void model.cancel()}
-                      onRemove={() => void model.remove()}
-                      onVerify={() => void model.verify()}
+                      onDownload={model.download}
+                      onCancel={model.cancel}
+                      onRemove={model.remove}
+                      onVerify={model.verify}
                     />
                   </div>
 
@@ -643,7 +815,7 @@ export default function Dashboard() {
                     id="section-session"
                     hidden={section !== "session"}
                   >
-                    <SessionCard control={session} form={form.form} patch={form.patch} />
+                    <MemoSessionCard control={session} form={form.form} patch={form.patch} />
                   </div>
 
                   <div
@@ -651,7 +823,7 @@ export default function Dashboard() {
                     id="section-devices"
                     hidden={section !== "devices"}
                   >
-                    <DevicesCard
+                    <MemoDevicesCard
                       form={form.form}
                       loaded={form.loaded}
                       patch={form.patch}
@@ -664,7 +836,7 @@ export default function Dashboard() {
                     id="section-profile"
                     hidden={section !== "profile"}
                   >
-                    <ProfileCard form={form.form} patch={form.patch} />
+                    <MemoProfileCard form={form.form} patch={form.patch} />
                   </div>
 
                   <div
@@ -672,7 +844,7 @@ export default function Dashboard() {
                     id="section-qa"
                     hidden={section !== "qa"}
                   >
-                    <QaLibraryCard form={form.form} patch={form.patch} />
+                    <MemoQaLibraryCard form={form.form} patch={form.patch} />
                   </div>
 
                   <div
@@ -680,79 +852,16 @@ export default function Dashboard() {
                     id="section-behavior"
                     hidden={section !== "behavior"}
                   >
-                    <BehaviorCard form={form.form} patch={form.patch} />
+                    <MemoBehaviorCard form={form.form} patch={form.patch} />
                   </div>
 
                   <div className="settings-section" id="section-save" hidden={section !== "save"}>
-                    <div className="settings-block">
-                      <div className="field-group">
-                        <p className="field-group-title">保存范围</p>
-                        <p className="muted small">
-                          模型接口、语音模型、面试会话、设备、简历与项目资料、回答行为都写在同一份配置里：
-                          点下方固定栏的「保存全部配置」一次性落盘，没有逐项保存。改动未落盘时界面不给提示，
-                          切换区块也不会丢，关闭窗口前记得保存。
-                        </p>
-                        <p className="muted small">
-                          <strong>会话进行中保存的配置，要到下一次「开始面试」才生效。</strong>
-                          会话启动时会把配置取一份快照：面试中途换模型、换设备、改提示词都不会影响
-                          当前这场（避免正在作答时接口突然变了，答案风格前后不一致）。浮层的
-                          不透明度、字号与主题例外——它们是即时生效的。
-                        </p>
-                      </div>
-                      <VersionCard />
-                      <div className="field-group">
-                        <p className="field-group-title">环境自检</p>
-                        <p className="muted small">
-                          跑一次本地诊断，把版本、语音模型、配置、会话数据库、音频设备与
-                          日志尾部的告警汇总出来。和命令行 `--doctor` 的报告内容完全一致。
-                          遇到问题时把这段贴出来，比截图更容易定位。
-                        </p>
-                        <div className="action-row">
-                          <button
-                            type="button"
-                            className="secondary"
-                            onClick={() => void runDoctor()}
-                            disabled={doctorBusy}
-                          >
-                            {doctorBusy ? "自检中…" : "运行环境自检"}
-                          </button>
-                          {/* 自检报告提到旧模型目录时才给这个动作：诊断发现问题
-                              却不提供动作，等于把活推回给用户。 */}
-                          {doctorText.includes("旧模型目录") && (
-                            <button
-                              type="button"
-                              className="ghost"
-                              onClick={() => void cleanLegacy()}
-                            >
-                              清理旧模型目录
-                            </button>
-                          )}
-                        </div>
-                        {doctorText && (
-                          <pre
-                            className="settings-mono doctor-output"
-                            aria-label="环境自检结果"
-                          >
-                            {doctorText}
-                          </pre>
-                        )}
-                      </div>
-
-                      <div className="field-group">
-                        <p className="field-group-title">日志</p>
-                        <div className="settings-kv">
-                          <span className="settings-kv-key">日志文件</span>
-                          <span className="settings-kv-val">
-                            <code className="settings-mono">logs\hint.log</code>
-                          </span>
-                          <span className="settings-kv-key">打开方式</span>
-                          <span className="settings-kv-val">下方固定栏的按钮，无需找到目录</span>
-                        </div>
-                        <p className="muted small">
-                          遇到问题时把该文件末尾的报错贴给开发者，比截图更容易定位。
-                        </p>
-                      </div>
-                    </div>
+                    <SaveSection
+                      doctorText={doctorText}
+                      doctorBusy={doctorBusy}
+                      onRunDoctor={runDoctor}
+                      onCleanLegacy={cleanLegacy}
+                    />
                   </div>
                 </div>
 
@@ -795,6 +904,7 @@ export default function Dashboard() {
           query={sessions.query}
           onQueryChange={sessions.setQuery}
           searching={sessions.searching}
+          searchError={sessions.searchError}
           isSearching={sessions.isSearching}
           limited={sessions.limited}
           loading={sessions.loading}

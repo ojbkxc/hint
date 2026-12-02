@@ -36,13 +36,6 @@ export function useSettingsForm(sessionRunning = false) {
   const [apiKey, setApiKey] = useState("");
   const [keySaved, setKeySaved] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  /**
-   * 配置文件损坏时后端备份的文件名；`""` = 没损坏。
-   *
-   * 损坏意味着简历、项目资料、接口配置全部回到默认值——用户必须立刻知道，
-   * 否则只会发现「我填的东西没了」。
-   */
-  const [settingsCorrupted, setSettingsCorrupted] = useState("");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [action, setAction] = useState<FormAction>("");
@@ -65,16 +58,9 @@ export function useSettingsForm(sessionRunning = false) {
       } else {
         setStatus(`读取配置失败：${settings.error}。已使用默认值。`);
       }
-      // 配置文件损坏时后端已回退默认值（简历/项目/接口配置都回到空），
-      // 用户必须马上知道——否则只会发现"我填的东西没了"。
-      //
-      // 用主动拉取而不是等事件：后端 setup 里发 notice 时，这里的 listen 还没
-      // 注册，事件不缓存会直接丢（真机验证时就是这个现象：日志有、界面没有）。
-      const corruption = await safeInvoke<string>("config_corruption_notice");
-      if (disposed) return;
-      if (corruption.ok && typeof corruption.data === "string" && corruption.data) {
-        setSettingsCorrupted(corruption.data);
-      }
+      // 配置损坏的提示由 Dashboard 统一拉取并渲染 banner（唯一调用点）。
+      // 这里曾经也拉一次 config_corruption_notice，但 `settingsCorrupted`
+      // 没有任何消费方——启动时白调两次、状态永远是死值，已删除。
       if (!disposed) setLoaded(true);
     })();
     return () => {
@@ -104,10 +90,23 @@ export function useSettingsForm(sessionRunning = false) {
   }, [form.provider]);
 
   // Base URL 变了（切预设或手改域名）后，上一接口拉到的模型名不再可信。
+  //
+  // 只在「实质变化」时作废：逐字输入时每个按键的 URL 都不同，但模型列表早已
+  // 是空的——每次 setModels([]) 换一个新数组引用，等于每个按键都让设置页全量
+  // 重渲染。规范化后相同（如只多/少一个尾斜杠）不视为变化；空列表直接跳过。
+  const lastBaseUrl = useRef(form.baseUrl);
   useEffect(() => {
+    const previous = lastBaseUrl.current;
+    lastBaseUrl.current = form.baseUrl;
+    if (
+      normalizeBaseUrl(previous, form.provider) ===
+      normalizeBaseUrl(form.baseUrl, form.provider)
+    ) {
+      return;
+    }
     modelsRequest.current += 1;
-    setModels([]);
-  }, [form.baseUrl]);
+    setModels((current) => (current.length === 0 ? current : []));
+  }, [form.baseUrl, form.provider]);
 
   const patch = useCallback((next: Partial<Settings>) => {
     setForm((current) => ({ ...current, ...next }));
@@ -164,7 +163,7 @@ export function useSettingsForm(sessionRunning = false) {
       // 会话在跑时明确说明「本场不生效」：settings 在 start_session 时已快照，
       // 改代理/模型/协议只影响下一次会话。不说清楚，用户会以为保存失败。
       const lateNote = sessionRunning
-        ? "；代理、模型、协议与音频设备对**正在进行的这场面试**不生效（会话启动时已固定），结束后重新开始面试才用新配置"
+        ? "；代理、模型、协议与音频设备对正在进行的这场面试不生效（会话启动时已固定），结束后重新开始面试才用新配置"
         : "";
       setStatus(
         present
@@ -306,7 +305,6 @@ export function useSettingsForm(sessionRunning = false) {
     setApiKey,
     keySaved,
     loaded,
-    settingsCorrupted,
     status,
     setStatus,
     busy,

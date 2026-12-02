@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { safeInvoke } from "./lib/tauri";
 
 /**
@@ -32,6 +32,15 @@ export default function UpdateGate({ onDone }: { onDone: () => void }) {
   const [phase, setPhase] = useState<Phase>("checking");
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [message, setMessage] = useState("");
+  /**
+   * 用 ref 持有最新的 onDone。
+   *
+   * 父组件通常内联传 `onDone={() => setReady(true)}`：每次父级重渲染都是新函数。
+   * 如果 run 依赖 onDone，effect（依赖 run）会跟着重跑——启动检查/下载被重复
+   * 发起。ref 让 run 的依赖恒为空，effect 只在挂载时跑一次。
+   */
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
 
   const run = useCallback(async () => {
     setPhase("checking");
@@ -40,11 +49,11 @@ export default function UpdateGate({ onDone }: { onDone: () => void }) {
     if (!result.ok) {
       // 命令层已经把所有失败折成 Ok(None)，走到这里说明是 IPC 异常：
       // 同样放行，不能让更新把应用卡死。
-      onDone();
+      onDoneRef.current();
       return;
     }
     if (!result.data) {
-      onDone();
+      onDoneRef.current();
       return;
     }
     // 有新版本：进入强制更新流程。
@@ -72,7 +81,7 @@ export default function UpdateGate({ onDone }: { onDone: () => void }) {
     // install_update 会让本进程退出，正常情况走不到这里。
     setPhase("done");
     setMessage("安装程序已启动，本窗口即将关闭。");
-  }, [onDone]);
+  }, []);
 
   useEffect(() => {
     void run();

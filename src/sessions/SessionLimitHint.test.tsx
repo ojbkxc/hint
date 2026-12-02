@@ -22,6 +22,7 @@ function renderList(props: { limited: boolean; totalCount: number; count: number
       query=""
       onQueryChange={vi.fn()}
       searching={false}
+      searchError=""
       isSearching={false}
       limited={props.limited}
       loading={false}

@@ -72,6 +72,21 @@ export type SessionState =
   | "error";
 
 /**
+ * 会话是否处于「活跃」状态（已连接 / 监听中 / 已就绪）。
+ *
+ * 这是活跃态判定的唯一事实来源。此前 Overlay 与 useSessionControl 各自维护
+ * 一份 `ACTIVE_STATES`：一份是 connected/listening/ready、另一份是
+ * connecting/listening——同一状态在两个界面上判定不同（主窗口把 ready/
+ * connected 当成未运行，开始按钮仍可点）。
+ *
+ * `connecting` 是启动中的过渡态，故意不在活跃集合里：调用方按语义自行决定
+ * 要不要算进去（「开始/结束」按钮算，手动提问不算——引擎还没就绪）。
+ */
+export function isSessionActive(state: string): boolean {
+  return state === "listening" || state === "ready" || state === "connected";
+}
+
+/**
  * 内存里保留的转录行数上限。
  *
  * 注意与「浮层显示几行」是两件事：显示区固定 3 行高（App.css 的

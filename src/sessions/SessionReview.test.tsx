@@ -46,6 +46,7 @@ function renderReview(props: Props = {}) {
       query=""
       onQueryChange={vi.fn()}
       searching={false}
+      searchError=""
       isSearching={false}
       limited={false}
       loading={false}
@@ -227,6 +228,38 @@ describe("SessionReview —— 右侧详情分支", () => {
   it("详情为空且无错误时提示「没有可显示的内容」", () => {
     renderReview({ selectedId: "s1", detail: null });
     expect(screen.getByText("没有可显示的内容。")).toBeInTheDocument();
+  });
+});
+
+describe("SessionReview —— 搜索错误", () => {
+  it("搜索失败只在搜索框下提示，列表照常渲染（不走列表错误分支）", () => {
+    // 回归：旧实现把搜索错误写进列表共用的 error，界面见到 error 就只渲染
+    // 错误块，把整个可翻的会话列表藏起来。
+    const { container } = renderReview({
+      sessions: [makeSummary({ id: "a", note: "第一场" })],
+      query: "kafka",
+      searchError: "搜索失败：索引损坏",
+    });
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("搜索失败：索引损坏");
+    // 错误在搜索框下方，而不是替换列表内容
+    expect(alert).toHaveClass("session-search-error");
+    expect(container.querySelector(".session-search-error")).not.toBeNull();
+    expect(screen.getByRole("button", { name: /第一场/ })).toBeInTheDocument();
+  });
+
+  it("搜索错误与列表错误可以同时出现，各自展示", () => {
+    renderReview({
+      sessions: [],
+      query: "kafka",
+      searchError: "搜索失败：索引损坏",
+      error: "读取会话失败：磁盘只读",
+    });
+    const alerts = screen.getAllByRole("alert").map((node) => node.textContent);
+    expect(alerts).toEqual(
+      expect.arrayContaining(["搜索失败：索引损坏", "读取会话失败：磁盘只读"]),
+    );
   });
 });
 

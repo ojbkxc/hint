@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -138,6 +138,27 @@ describe("UpdateGate —— 启动检查更新", () => {
       expect(after).toBeGreaterThan(before);
     });
     expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it("父组件重渲染换新 onDone 时不会重跑检查（effect 依赖稳定）", async () => {
+    // 回归：onDone 内联在父组件里，每次父级重渲染都是新函数；若 run 依赖它，
+    // effect 会跟着重跑，启动检查被重复发起。
+    let resolveCheck!: (value: unknown) => void;
+    backend.state.latest = () =>
+      new Promise((resolve) => {
+        resolveCheck = resolve;
+      });
+    const { rerender } = render(<UpdateGate onDone={() => {}} />);
+    await waitFor(() => expect(commandsCalled()).toContain("check_update"));
+
+    rerender(<UpdateGate onDone={() => {}} />);
+    // 旧实现会在这次重渲染后立刻发起第二次 check_update（effect 重跑）。
+    expect(commandsCalled().filter((command) => command === "check_update")).toHaveLength(1);
+
+    await act(async () => {
+      resolveCheck(null);
+    });
+    expect(commandsCalled().filter((command) => command === "check_update")).toHaveLength(1);
   });
 
   it("安装失败时显示原因而不是假装成功", async () => {

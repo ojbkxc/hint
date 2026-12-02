@@ -1,6 +1,7 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const backend = vi.hoisted(() => {
   const calls: Array<{ command: string; args: unknown }> = [];
@@ -60,6 +61,10 @@ beforeEach(() => {
   dialog.state.nextSelection = null;
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe("ProfileCard —— 两个 textarea 双向绑定", () => {
   it("简历与项目资料分别显示表单值，改动各自 patch 对应字段", () => {
     const { patch } = renderCard(
@@ -82,6 +87,32 @@ describe("ProfileCard —— 两个 textarea 双向绑定", () => {
     renderCard(makeForm({ resume: "abcdef", projects: "12" }));
     expect(screen.getByText("6 / 25000")).toBeInTheDocument();
     expect(screen.getByText("2 / 25000")).toBeInTheDocument();
+  });
+
+  it("字数统计不再逐击键播报：aria-live 去抖后才更新", () => {
+    // 可见数字即时更新，但读屏播报区要等停手（800ms）才更新一次，
+    // 否则打一段字会被「1 / 25000、2 / 25000…」反复打断。
+    vi.useFakeTimers();
+    const { container, rerender } = render(
+      <ProfileCard form={makeForm({ resume: "abc" })} patch={vi.fn()} />,
+    );
+    const live = container.querySelector(
+      ".visually-hidden[aria-live='polite']",
+    ) as HTMLElement;
+    expect(live).not.toBeNull();
+    expect(live.textContent).toContain("3 字");
+
+    rerender(<ProfileCard form={makeForm({ resume: "abcd" })} patch={vi.fn()} />);
+    // 可见计数已变，播报区还是旧值
+    expect(screen.getByText("4 / 25000")).toBeInTheDocument();
+    expect(live.textContent).toContain("3 字");
+
+    act(() => {
+      vi.advanceTimersByTime(800);
+    });
+    expect(live.textContent).toContain("4 字");
+    // 可见计数本身不再挂 aria-live
+    expect(screen.getByText("4 / 25000")).not.toHaveAttribute("aria-live");
   });
 });
 
@@ -329,6 +360,67 @@ describe("ProfileCard —— 档案事实的编辑与删除", () => {
       target: { value: "   " },
     });
     expect(screen.getByText("保存")).toBeDisabled();
+  });
+});
+
+describe("ProfileCard —— 编辑态按对象定位（下标重排不串位）", () => {
+  const profile: Settings["profile"] = {
+    organizedAt: 1,
+    sources: ["简历.md"],
+    facts: [
+      { kind: "basics", text: "A 第一条", tags: [] },
+      { kind: "project", text: "B 第二条 自动化", tags: ["自动化"] },
+      { kind: "qa", text: "C 第三条", tags: [] },
+    ],
+  };
+
+  /** 让 patch 真正回写 props（模拟 Dashboard 的表单状态），重排才会发生。 */
+  function StatefulCard({
+    initial,
+    onForm,
+  }: {
+    initial: Settings;
+    onForm: (form: Settings) => void;
+  }) {
+    const [form, setForm] = useState(initial);
+    onForm(form);
+    return (
+      <ProfileCard
+        form={form}
+        patch={(next) => setForm((current) => ({ ...current, ...next }))}
+      />
+    );
+  }
+
+  it("编辑 B 时删除它前面的 A：编辑器跟着 B 走，保存不串到 C", async () => {
+    // 旧实现用下标定位编辑态：删掉前面的条目后下标 2 指向了 C，
+    // 保存会把 B 的草稿写进 C 的档案。
+    let latest = makeForm({ profile });
+    render(
+      <StatefulCard
+        initial={latest}
+        onForm={(form) => {
+          latest = form;
+        }}
+      />,
+    );
+
+    await userEvent.click(screen.getByText(/B 第二条 自动化/));
+    expect(screen.getByLabelText("编辑第 2 条事实")).toHaveValue("B 第二条 自动化");
+
+    await userEvent.click(screen.getByLabelText("删除第 1 条事实"));
+
+    // B 前移成第 1 条：编辑器必须还在 B 上，草稿不丢。
+    const editor = screen.getByLabelText("编辑第 1 条事实");
+    expect(editor).toHaveValue("B 第二条 自动化");
+
+    fireEvent.change(editor, { target: { value: "B 第二条 改过" } });
+    await userEvent.click(screen.getByText("保存"));
+
+    expect(latest.profile?.facts.map((f) => f.text)).toEqual([
+      "B 第二条 改过",
+      "C 第三条",
+    ]);
   });
 });
 

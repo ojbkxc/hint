@@ -32,6 +32,7 @@ function renderWithNote(note: string, onRename = vi.fn(async () => {})) {
       query=""
       onQueryChange={vi.fn()}
       searching={false}
+      searchError=""
       isSearching={false}
       limited={false}
       loading={false}

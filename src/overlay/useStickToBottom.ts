@@ -17,6 +17,16 @@ export function useStickToBottom(
 ) {
   const stick = useRef(true);
   const lastCount = useRef(0);
+  /**
+   * 最后一条的内容指纹。
+   *
+   * 转录窗口上限是 6 条（见 MAX_TRANSCRIPT_LINES）：第 7 条进来时长度仍是 6，
+   * 只依赖 `lines.length` 的话 effect 不会重跑，新行永远滚不进视野。最后一条
+   * 的 id 变化覆盖「追加/替换」，text 变化覆盖「同一行流式增长」。
+   */
+  const last = lines.length > 0 ? lines[lines.length - 1] : undefined;
+  const lastId = last?.id ?? 0;
+  const lastText = last?.text ?? "";
 
   useEffect(() => {
     const node = ref.current;
@@ -30,7 +40,7 @@ export function useStickToBottom(
       if (node) node.scrollTop = node.scrollHeight;
     });
     return () => cancelAnimationFrame(raf);
-  }, [ref, lines.length]);
+  }, [ref, lines.length, lastId, lastText]);
 
   function onScroll() {
     const node = ref.current;

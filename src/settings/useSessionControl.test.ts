@@ -158,6 +158,16 @@ describe("useSessionControl —— 初始与状态事件", () => {
     expect(result.current.notice).toBe("不认识的状态");
   });
 
+  it("ready / connected 也算运行态（与浮层共用同一套活跃集合）", async () => {
+    // 回归：旧实现主窗口的 ACTIVE_STATES 只有 connecting/listening，
+    // ready/connected 时 running=false——开始按钮仍可点、结束按钮反而禁用。
+    const { result } = await mount();
+    emitStatus({ state: "ready", message: "已就绪" });
+    expect(result.current.running).toBe(true);
+    emitStatus({ state: "connected", message: "已连接" });
+    expect(result.current.running).toBe(true);
+  });
+
   it("缺 state 或非 record 的 payload 被忽略", async () => {
     const { result } = await mount();
     emitStatus({ message: "没有 state" });

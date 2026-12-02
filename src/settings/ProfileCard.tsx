@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { describeError, isTauri, safeInvoke } from "../lib/tauri";
-import type { ProfileRetrieval, Settings } from "./types";
+import type { ProfileFact, ProfileRetrieval, Settings } from "./types";
 import { deriveStatusTone, statusToneClass } from "./statusTone";
 
 /** 与后端提示词截断保持一致：简历与项目资料各最多 25000 字。 */
@@ -15,17 +15,51 @@ type Props = {
 type ImportField = "resume" | "projects";
 
 /**
+ * 字数统计。
+ *
+ * 可见数字每击键都更新（用户要即时反馈），但 `aria-live` 不能跟着每击键
+ * 播报——读屏用户打一段字会被「1 / 25000、2 / 25000…」反复打断。播报区
+ * 单独做 800ms 去抖：停手后才读一次当前字数与超限状态。
+ */
+function CharCount({
+  label,
+  value,
+  limit,
+}: {
+  label: string;
+  value: number;
+  limit: number;
+}) {
+  const [announced, setAnnounced] = useState(value);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setAnnounced(value), 800);
+    return () => window.clearTimeout(timer);
+  }, [value]);
+  return (
+    <>
+      <p className={`char-count${value > limit ? " is-over" : ""}`}>
+        {value} / {limit}
+      </p>
+      <span className="visually-hidden" aria-live="polite">
+        {label} {announced} 字，上限 {limit} 字
+        {announced > limit ? "，已超出上限，超出部分会被截断" : ""}
+      </span>
+    </>
+  );
+}
+
+/**
  * 把 `organizedAt` 渲染成「上次整理于 …」。
  *
  * `organizedAt` 的语义是 **0 = 未知**（旧档案没有这个字段时前端归一成 0），
  * 不是「1970 年整理」。所以 0 时返回空串，调用方据此不显示这一行——
  * 显示「整理于 1970 年」会让用户以为档案是坏的。
  */
-function organizedLabel(organizedAt: number): string {
+export function organizedLabel(organizedAt: number, now = Date.now()): string {
   if (!Number.isFinite(organizedAt) || organizedAt <= 0) return "";
   const when = new Date(organizedAt);
   if (Number.isNaN(when.getTime())) return "";
-  const days = Math.floor((Date.now() - organizedAt) / 86_400_000);
+  const days = Math.floor((now - organizedAt) / 86_400_000);
   const stamp = `${when.getFullYear()}-${String(when.getMonth() + 1).padStart(2, "0")}-${String(when.getDate()).padStart(2, "0")}`;
   if (days <= 0) return `上次整理于今天（${stamp}）`;
   if (days === 1) return `上次整理于昨天（${stamp}）`;
@@ -66,9 +100,34 @@ export default function ProfileCard({ form, patch }: Props) {
   const [status, setStatus] = useState("");
   const [organizing, setOrganizing] = useState(false);
   const [organizeStatus, setOrganizeStatus] = useState("");
-  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  /**
+   * 正在编辑的事实（按对象引用定位，不用下标）。
+   *
+   * 用下标会串位：编辑第 2 条时删掉第 1 条，下标 2 还在、但它现在指向原来的
+   * 第 3 条——保存会把 A 的草稿写进 B 的档案。对象引用在数组重排/删除后仍指向
+   * 同一条事实（后端没有给事实发 id，引用就是最稳的身份）。
+   */
+  const [editingFact, setEditingFact] = useState<ProfileFact | null>(null);
   const [editingText, setEditingText] = useState("");
   const [editingTags, setEditingTags] = useState("");
+  /**
+   * 事实列表的稳定 key。
+   *
+   * 后端事实没有 id；用数组下标当 key 时，删掉前面一条会让后面所有条目复用
+   * 错位的 DOM。用对象引用做 WeakMap 键：未被编辑的事实对象在 patch 之间
+   * 保持同一引用，key 就稳定；被编辑后产生的新对象会拿到新 key（只重挂它自己）。
+   */
+  const factIds = useRef(new WeakMap<ProfileFact, string>());
+  const nextFactId = useRef(0);
+  function factKey(fact: ProfileFact): string {
+    let id = factIds.current.get(fact);
+    if (!id) {
+      nextFactId.current += 1;
+      id = `fact-${nextFactId.current}`;
+      factIds.current.set(fact, id);
+    }
+    return id;
+  }
 
   /**
    * 把用户输入的标签串解析成数组。
@@ -119,22 +178,25 @@ export default function ProfileCard({ form, patch }: Props) {
    *
    * `patch` 是**浅合并**，所以必须重建整个 profile 对象——直接改 `form.profile.facts`
    * 里的元素等于原地改传入的 props，React 不会重渲染，保存时也未必带上。
+   * 定位用对象引用而不是下标：编辑期间前面的条目被删掉也不会写错档案。
    */
-  function updateFact(index: number, next: Partial<{ text: string; tags: string[] }>) {
+  function updateFact(fact: ProfileFact, next: Partial<{ text: string; tags: string[] }>) {
     if (!form.profile) return;
-    const text = next.text ?? form.profile.facts[index]?.text ?? "";
+    const text = next.text ?? fact.text;
     if (!text.trim()) return; // 空正文没有意义，也不该进 prompt
-    const facts = form.profile.facts.map((fact, i) =>
-      i === index ? { ...fact, ...next, text: text.trim() } : fact,
+    const facts = form.profile.facts.map((item) =>
+      item === fact ? { ...item, ...next, text: text.trim() } : item,
     );
     patch({ profile: { ...form.profile, facts } });
   }
 
   /** 删一条事实。删光则整个档案置空，退回「整段发送」路径。 */
-  function removeFact(index: number) {
+  function removeFact(fact: ProfileFact) {
     if (!form.profile) return;
-    const facts = form.profile.facts.filter((_, i) => i !== index);
-    setEditingIndex(null);
+    // 删的正好是正在编辑的那条：关掉编辑器；删别的条目时编辑态跟着对象走，
+    // 不会因为下标前移而串到另一条档案上。
+    if (editingFact === fact) setEditingFact(null);
+    const facts = form.profile.facts.filter((item) => item !== fact);
     if (facts.length === 0) {
       patch({ profile: null });
       setOrganizeStatus("已删除全部事实，档案清空；之后按「简历 / 项目资料」整段发送。");
@@ -270,12 +332,7 @@ export default function ProfileCard({ form, patch }: Props) {
             aria-label="简历"
             placeholder="粘贴简历文本，或点右上角「从文件导入」选择 TXT / MD / DOCX / PDF。简历与项目资料各最多 25000 字，超出部分会截断，并在给模型的提示词里标注「内容过长已截断」。"
           />
-          <p
-            className={`char-count${form.resume.length > IMPORT_LIMIT ? " is-over" : ""}`}
-            aria-live="polite"
-          >
-            {form.resume.length} / {IMPORT_LIMIT}
-          </p>
+          <CharCount label="简历" value={form.resume.length} limit={IMPORT_LIMIT} />
         </div>
       </div>
 
@@ -302,12 +359,7 @@ export default function ProfileCard({ form, patch }: Props) {
             aria-label="项目资料"
             placeholder="项目背景、技术栈、你负责的部分、难点与量化结果。也可从 TXT / MD / DOCX / PDF 导入；最多 25000 字，超出会截断并标注。"
           />
-          <p
-            className={`char-count${form.projects.length > IMPORT_LIMIT ? " is-over" : ""}`}
-            aria-live="polite"
-          >
-            {form.projects.length} / {IMPORT_LIMIT}
-          </p>
+          <CharCount label="项目资料" value={form.projects.length} limit={IMPORT_LIMIT} />
         </div>
 
         {status && <p className={statusToneClass(deriveStatusTone(status))}>{status}</p>}
@@ -318,8 +370,8 @@ export default function ProfileCard({ form, patch }: Props) {
       </div>
 
       {/* 整理：把多份文档压成可检索的紧凑档案。
-          为什么值得单独一步——见 docs：不整理时简历+项目各最多 25000 字**每次请求
-          全量发送**，中文两万五千字约 18–25k tokens，首字延迟与 prompt 长度近似成正比。
+          为什么值得单独一步——见 docs：不整理时简历+项目各最多 25000 字每次请求
+          全量发送，中文两万五千字约 18–25k tokens，首字延迟与 prompt 长度近似成正比。
           整理之后每轮只发常驻段 + 命中片段（约 2600 字）。 */}
       <div className="field-group">
         <p className="field-group-title">面试档案（整理，可选）</p>
@@ -371,7 +423,7 @@ export default function ProfileCard({ form, patch }: Props) {
                 `，基于 ${form.profile.sources.join("、")}`}
               。提问时按关键词挑相关几条发送。
               <br />
-              整理难免有偏差（写错数字、编出不存在的细节），**逐条可改可删**——留下
+              整理难免有偏差（写错数字、编出不存在的细节），逐条可改可删——留下
               不准确的条目，面试时会被直接念出去。
             </p>
             {isProfileStale(form.profile.organizedAt, form.materialsChangedAt) && (
@@ -382,9 +434,9 @@ export default function ProfileCard({ form, patch }: Props) {
             )}
             <ul className="profile-fact-list">
               {form.profile.facts.map((fact, index) => (
-                <li key={index}>
+                <li key={factKey(fact)}>
                   <span className="profile-fact-kind">{fact.kind}</span>
-                  {editingIndex === index ? (
+                  {editingFact === fact ? (
                     <span className="profile-fact-edit">
                       <textarea
                         className="form-input profile-fact-input"
@@ -409,11 +461,11 @@ export default function ProfileCard({ form, patch }: Props) {
                         type="button"
                         className="ghost mini-import"
                         onClick={() => {
-                          updateFact(index, {
+                          updateFact(fact, {
                             text: editingText.trim(),
                             tags: parseTags(editingTags),
                           });
-                          setEditingIndex(null);
+                          setEditingFact(null);
                         }}
                         disabled={!editingText.trim()}
                       >
@@ -422,7 +474,7 @@ export default function ProfileCard({ form, patch }: Props) {
                       <button
                         type="button"
                         className="ghost mini-import"
-                        onClick={() => setEditingIndex(null)}
+                        onClick={() => setEditingFact(null)}
                       >
                         取消
                       </button>
@@ -434,7 +486,7 @@ export default function ProfileCard({ form, patch }: Props) {
                           type="button"
                           className="profile-fact-text"
                           onClick={() => {
-                            setEditingIndex(index);
+                            setEditingFact(fact);
                             setEditingText(fact.text);
                             setEditingTags(fact.tags.join(", "));
                           }}
@@ -451,7 +503,7 @@ export default function ProfileCard({ form, patch }: Props) {
                       <button
                         type="button"
                         className="profile-fact-remove"
-                        onClick={() => removeFact(index)}
+                        onClick={() => removeFact(fact)}
                         title="删除这条（不进 prompt）"
                         aria-label={`删除第 ${index + 1} 条事实`}
                       >
@@ -465,7 +517,7 @@ export default function ProfileCard({ form, patch }: Props) {
 
             {/* 检索预览：验证「某个问题会发送哪几条」。
                 「按问题检索」是省 token 的核心机制，但此前是黑盒——关键词错了会
-                悄悄漏掉最该说的经历，用户无从判断。这里用**同一个**
+                悄悄漏掉最该说的经历，用户无从判断。这里用同一个
                 Profile::retrieve，预览与实际发送不可能不一致。 */}
             <div className="profile-preview">
               <div className="profile-organize-row">

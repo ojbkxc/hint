@@ -28,6 +28,17 @@ export default function QuestionBar({ running }: Props) {
   const [busy, setBusy] = useState(false);
   const [hint, setHint] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
+  /** 「已提交」提示的定时器；卸载时必须清掉，避免对已卸载组件 setState。 */
+  const hintTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (hintTimer.current !== null) {
+        window.clearTimeout(hintTimer.current);
+        hintTimer.current = null;
+      }
+    };
+  }, []);
 
   const submit = useCallback(async () => {
     const question = text.trim();
@@ -43,7 +54,11 @@ export default function QuestionBar({ running }: Props) {
     setText("");
     // 提交成功给一句极短反馈：浮层空间宝贵，不留常驻提示。
     setHint("已提交");
-    window.setTimeout(() => setHint(""), 1500);
+    if (hintTimer.current !== null) window.clearTimeout(hintTimer.current);
+    hintTimer.current = window.setTimeout(() => {
+      hintTimer.current = null;
+      setHint("");
+    }, 1500);
     inputRef.current?.focus();
   }, [text, busy]);
 

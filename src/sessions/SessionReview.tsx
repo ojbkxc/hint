@@ -10,6 +10,8 @@ type Props = {
   query: string;
   onQueryChange: (next: string) => void;
   searching: boolean;
+  /** 搜索失败的原因：只在搜索框下展示，不参与列表分支（列表照常可用）。 */
+  searchError: string;
   /** 是否处于搜索状态：区分「没搜」与「搜了没结果」。 */
   isSearching: boolean;
   /** 是否因为条数上限被截断。 */
@@ -45,6 +47,7 @@ export default function SessionReview(props: Props) {
     query,
     onQueryChange,
     searching,
+    searchError,
     isSearching,
     limited,
     loading,
@@ -129,6 +132,14 @@ export default function SessionReview(props: Props) {
             </span>
           )}
         </div>
+
+        {/* 搜索错误只挂在这里：不能走上面的列表错误分支，否则一次搜索失败
+            就把整个可翻的会话列表藏起来。 */}
+        {searchError && (
+          <p className="error-text session-search-error" role="alert">
+            {searchError}
+          </p>
+        )}
 
         {limited && (
           <p className="session-limit-hint">

@@ -511,7 +511,11 @@ describe("Dashboard —— banner 事件与自动消失", () => {
     expect(banner).toHaveTextContent("模型已就绪");
     expect(banner).toHaveClass("dashboard-banner", "banner-info");
     expect(banner).toHaveAttribute("aria-live", "polite");
-    expect(banner).toHaveAttribute("title", "点击关闭");
+    // role 挂在容器上（放 button 上会覆盖 button 语义），关闭提示在内层按钮上。
+    expect(banner.tagName).toBe("DIV");
+    expect(
+      screen.getByRole("button", { name: "模型已就绪" }),
+    ).toHaveAttribute("title", "点击关闭");
   });
 
   it("level=error → banner-error 且 aria-live=assertive", async () => {

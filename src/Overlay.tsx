@@ -7,8 +7,7 @@ import { useCaptureAnswer } from "./lib/useCaptureAnswer";
 import { useOverlayEvents } from "./lib/useOverlayEvents";
 import { safeInvoke } from "./lib/tauri";
 import QuestionBar from "./overlay/QuestionBar";
-
-const ACTIVE_STATES = new Set(["connected", "listening", "ready"]);
+import { isSessionActive } from "./overlay/types";
 
 type Toast = { level: "info" | "error"; message: string; key: number };
 
@@ -37,8 +36,7 @@ export default function Overlay() {
   // 状态取值见 overlay/types.ts 的 SessionState：没有 "running"，
   // 进行中是 listening/ready/connected，启动过程是 connecting——按钮都该显示「结束」，
   // 否则启动那几秒会显示「开始面试」，用户会再点一次。
-  const running =
-    ACTIVE_STATES.has(status.state) || status.state === "connecting";
+  const running = isSessionActive(status.state) || status.state === "connecting";
   const toggleSession = useCallback(async () => {
     setSessionBusy(true);
     try {
@@ -199,7 +197,7 @@ export default function Overlay() {
 
       {/* 手动提问行：识别不准时直接在浮层里打字问，不用切窗口。
           放在答案区之后、状态栏之前——既显眼又不挤占答案空间。 */}
-      <QuestionBar running={ACTIVE_STATES.has(status.state)} />
+      <QuestionBar running={isSessionActive(status.state)} />
 
       <StatusBar
         levels={levels}
@@ -213,24 +211,31 @@ export default function Overlay() {
       />
 
       {toast && (
-        <button
+        <div
           key={toast.key}
-          type="button"
           role={toast.level === "error" ? "alert" : "status"}
           aria-live={toast.level === "error" ? "assertive" : "polite"}
           className={`overlay-toast toast-${toast.level}`}
           onClick={dismissToast}
-          title={`${toast.message}（点击关闭）`}
         >
-          {toast.message}
-        </button>
+          {/* role/aria-live 放在容器上：放在 button 上会覆盖 button 语义。
+              点击容器关闭（鼠标习惯不变），键盘用里面这个按钮关闭。 */}
+          <button
+            type="button"
+            className="overlay-toast-dismiss"
+            onClick={dismissToast}
+            title={`${toast.message}（点击关闭）`}
+          >
+            {toast.message}
+          </button>
+        </div>
       )}
     </div>
   );
 }
 
 function statusTone(state: string): string {
-  if (ACTIVE_STATES.has(state)) return "tone-ok";
+  if (isSessionActive(state)) return "tone-ok";
   if (state === "error") return "tone-error";
   if (state === "connecting") return "tone-pending";
   return "tone-idle";

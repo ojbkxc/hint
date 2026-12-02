@@ -30,7 +30,19 @@ export function useSessions(enabled: boolean) {
   const [total, setTotal] = useState(0);
   const [limited, setLimited] = useState(false);
   const [searching, setSearching] = useState(false);
+  /**
+   * 搜索失败的原因（与列表错误 `error` 分开）。
+   *
+   * 搜索失败不能写进 `error`：那是「列表读不出来」的专用状态，界面见到它就
+   * 只渲染错误、把整个列表藏起来——用户搜错一个词就把可翻的会话全丢了。
+   * 搜索错误只在搜索框下方展示，列表照常可用。
+   */
+  const [searchError, setSearchError] = useState("");
   const [error, setError] = useState("");
+  /**
+   * 搜索重跑序号：刷新列表后命中集合必须重算，搜索失败也要借刷新自愈。
+   */
+  const [searchNonce, setSearchNonce] = useState(0);
   const [selectedId, setSelectedId] = useState("");
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -45,6 +57,7 @@ export function useSessions(enabled: boolean) {
     const requestId = ++listRequest.current;
     setLoading(true);
     setError("");
+    setSearchError("");
     const result = await safeInvoke<unknown>("list_sessions");
     if (listRequest.current !== requestId) return;
     if (!result.ok) {
@@ -53,7 +66,10 @@ export function useSessions(enabled: boolean) {
       setLimited(false);
       setError(`读取会话失败：${result.error}`);
     } else {
-      setSessions(normalizeSessions(result.data));
+      // 只归一一次：total 的兜底也要用同一份结果，重复归一既浪费又可能
+      // 产生两份不一致的列表。
+      const list = normalizeSessions(result.data);
+      setSessions(list);
       // 后端把 { sessions, total, limited } 一起返回；老格式（纯数组）没有这两个
       // 字段时退回「总数 = 当前条数、未截断」。
       const payload = result.data as { total?: unknown; limited?: unknown } | unknown[] | null;
@@ -61,7 +77,6 @@ export function useSessions(enabled: boolean) {
         payload && !Array.isArray(payload) && typeof payload === "object"
           ? Number((payload as { total?: unknown }).total)
           : NaN;
-      const list = normalizeSessions(result.data);
       setTotal(Number.isFinite(fromPayload) ? fromPayload : list.length);
       setLimited(
         payload && !Array.isArray(payload) && typeof payload === "object"
@@ -70,6 +85,8 @@ export function useSessions(enabled: boolean) {
       );
     }
     setLoading(false);
+    // 列表变了，搜索命中集合要重算；上一次搜索失败也在这里自动重试。
+    setSearchNonce((nonce) => nonce + 1);
   }, []);
 
   useEffect(() => {
@@ -77,14 +94,18 @@ export function useSessions(enabled: boolean) {
   }, [enabled, refresh]);
 
   // 搜索：防抖 250ms。每次按键都打一次后端没有意义，而 250ms 用户感觉不到延迟。
+  // `searchNonce` 由 refresh 递增：刷新后重算命中集合，失败过的搜索也自动重试。
   useEffect(() => {
     const trimmed = query.trim();
     if (trimmed === "") {
       setMatchedIds(null);
+      setSearchError("");
       setSearching(false);
       return;
     }
     setSearching(true);
+    // 新一轮搜索开始：上一轮的失败提示先撤掉，结果落定后再按需重建。
+    setSearchError("");
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void (async () => {
@@ -92,10 +113,13 @@ export function useSessions(enabled: boolean) {
         if (cancelled) return;
         if (result.ok && Array.isArray(result.data)) {
           setMatchedIds(result.data.map((id) => String(id)));
+          // 成功后必须清掉旧错误：否则一次网络抖动会让「搜索失败」永远挂着。
+          setSearchError("");
         } else {
-          // 搜索失败不要把列表清空——用户至少还能按时间翻。
+          // 搜索失败不要把列表清空——用户至少还能按时间翻。错误只进
+          // `searchError`（搜索框下方展示），不参与列表分支。
           setMatchedIds(null);
-          setError(`搜索失败：${result.ok ? "返回格式异常" : result.error}`);
+          setSearchError(`搜索失败：${result.ok ? "返回格式异常" : result.error}`);
         }
         setSearching(false);
       })();
@@ -104,7 +128,7 @@ export function useSessions(enabled: boolean) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, searchNonce]);
 
   const open = useCallback(async (id: string) => {
     const requestId = ++detailRequest.current;
@@ -304,6 +328,8 @@ export function useSessions(enabled: boolean) {
     query,
     setQuery,
     searching,
+    /** 搜索失败的原因（与列表错误分开；只在搜索框下展示，不影响列表）。 */
+    searchError,
     /** 是否处于搜索状态（区分「没搜」与「搜了没结果」）。 */
     isSearching: matchedIds !== null,
     /** 是否因为条数上限被截断（界面据此提示「只显示最近 200 条」）。 */

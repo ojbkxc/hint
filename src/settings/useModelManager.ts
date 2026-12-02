@@ -21,6 +21,17 @@ export function useModelManager() {
   const [notice, setNotice] = useState("");
   const disposed = useRef(false);
   const fetching = useRef(false);
+  /** 「取消后延迟回读」的定时器；卸载时必须清掉，否则会在组件外触发一次刷新。 */
+  const refreshTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimer.current !== null) {
+        window.clearTimeout(refreshTimer.current);
+        refreshTimer.current = null;
+      }
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     if (fetching.current) return;
@@ -131,7 +142,11 @@ export function useModelManager() {
     }
     setNotice("已请求取消下载，稍后状态会自动更新。");
     // 给下载线程一点时间收尾，再回读真实状态。
-    window.setTimeout(() => void refresh(), 1500);
+    if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
+    refreshTimer.current = window.setTimeout(() => {
+      refreshTimer.current = null;
+      void refresh();
+    }, 1500);
   }, [refresh]);
 
   const remove = useCallback(async () => {
