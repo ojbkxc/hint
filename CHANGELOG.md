@@ -4,7 +4,19 @@
 
 只记录每个版本对用户或开发者有实际影响的变化；更早的细节见 git history。
 
-fix: 浮层几何恢复偏差诊断（临时调试日志）
+## [Unreleased]
+
+### 修复（审计整改）
+
+- CI 门禁：发版流水线接入构建验证（release 复用 build 的检查/测试/审计），修复 rustfmt 失败，发版前必须全绿。
+- 版本号单一源：根 `Cargo.toml` 新增 `[workspace.package] version`，4 个 crate 与 `src-tauri` 改为 `version.workspace = true`，删除 `tauri.conf.json` 的 `version`（Tauri 自动回落 Cargo 包版本）；新增 `scripts/bump-version.mjs` / `scripts/check-version.mjs` 统一改版与自检。
+- 浮层几何：修复默认几何公式的二次 DPI 缩放（125%/150%/200% 缩放下浮层半出屏/全出屏），持久化恢复偏差的诊断见下节。
+- 更新链路校验：安装包下载增加来源白名单与大小上限等校验，不再对任意 URL 静默执行。
+- LLM 超时：放宽流式/整理请求的超时预算（推理模型 TTFT 中位 26.8s、最高 118s），避免长回答被误判超时。
+- 前端缺陷：会话搜索失败可见且可重试、档案编辑删除使用稳定 key、VersionCard 测试去除真定时器 flake。
+- 安全与依赖：修复 2 条 RUSTSEC 告警（url / cookie 升级）；CSP 增加 `base-uri 'self'`；release 恢复 panic unwind，让音频线程的 catch_unwind 兜底生效。
+
+### 浮层几何恢复偏差诊断（临时调试日志）
 
 真机验证浮层几何持久化时发现：写入 overlayBounds 后重启，浮层恢复的实际
 位置与尺寸与写入值存在固定偏差。

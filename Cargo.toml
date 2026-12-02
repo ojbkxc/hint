@@ -8,9 +8,16 @@ members = [
     "src-tauri",
 ]
 
+# 版本号单一源：所有成员包（4 个 crates + src-tauri）用 version.workspace = true
+# 继承这里的版本；tauri.conf.json 不写 version，Tauri 自动回落到 Cargo 包版本。
+# 改版统一走 scripts/bump-version.mjs，一致性由 scripts/check-version.mjs 自检。
+[workspace.package]
+version = "1.1.123"
+
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# 不要加 panic = "abort"：hint-audio 的 engine 用 catch_unwind 兜底录音线程的
+# panic（abort 会让 catch_unwind 失效并直接杀进程），release 必须保持 unwind。
 strip = true
