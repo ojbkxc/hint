@@ -171,15 +171,24 @@ jobs:
       - name: 壳层单元测试
         shell: pwsh
         run: |
-          # 失败时把完整输出写进 step summary：无 token 读不到 job 日志，
-          # summary 走 check-run annotation 可公开读取，能拿到真实测试名/断言。
-          cargo test --locked -p hint --lib 2>&1 | Tee-Object -FilePath test-out.txt
+          # 关键：用 cmd 层重定向而非 PowerShell 管道。pwsh 下
+          # `cargo ... 2>&1 | Tee-Object` 会让原生命令的退出码被管道吞掉
+          # （上一版就因此 0 秒秒退、测试根本没跑）。cmd /c 的重定向让
+          # $LASTEXITCODE 干净等于 cargo 的真实退出码。
+          cmd /c "cargo test --locked -p hint --lib > test-out.txt 2>&1"
           $code = $LASTEXITCODE
+          Get-Content test-out.txt
           if ($code -ne 0) {
-            "### 壳层单元测试失败（cargo test -p hint --lib，exit $code）" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-            "```" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-            Get-Content test-out.txt -Tail 120 | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-            "```" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            # step summary 走 run 页（无 token 读不到），但保留供人工查看。
+            "### 壳层单元测试失败（exit $code）" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Get-Content test-out.txt -Tail 200 | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            # 失败测试名做成 annotation：这是无 token 时唯一匿名可读的出口
+            # （check-run annotations API 公开）。取含失败关键字的行，最多 10 条。
+            $hits = Select-String -Path test-out.txt -Pattern 'FAILED','panicked at','failures:','assertion'
+            foreach ($h in ($hits | Select-Object -First 10)) {
+              $line = ($h.Line -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
+              if ($line.Trim().Length -gt 0) { Write-Output "::error::$line" }
+            }
           }
           exit $code
 
