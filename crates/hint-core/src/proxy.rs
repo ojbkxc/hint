@@ -14,14 +14,16 @@
 //! 2. **注册表里的 `ProxyServer` 可能是按协议分开的**（`http=h:p;https=h:p`），
 //!    取 https 优先、其次 http，与浏览器行为一致。
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// 代理模式。
 ///
 /// 默认 **System**：装了代理软件的用户不用手动配就能连上（代理软件开「系统代理」
 /// 时会把地址写进注册表）；没装代理软件的机器上 `detect_system_proxy()` 返回
 /// `None`，实际行为与 `direct` 逐字节等价——所以这个默认值对两种机器都安全。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyMode {
     /// 直连，不读系统代理也不用手填的代理。
@@ -32,6 +34,12 @@ pub enum ProxyMode {
     /// 手动指定。
     Manual,
 }
+
+crate::settings::lenient_enum_deserialize!(ProxyMode, ProxyMode::System, {
+    "direct" => Direct,
+    "system" => System,
+    "manual" => Manual,
+});
 
 impl ProxyMode {
     /// 用于日志与前端契约的短名。
@@ -133,7 +141,55 @@ pub fn parse_windows_proxy_registry(output: &str) -> Option<String> {
 ///
 /// 只在 `proxy_mode == System` 时调用；失败（无代理软件 / reg 不可用）返回
 /// `None`，调用方按直连处理——不能让「探测系统代理失败」变成「应用无法联网」。
+///
+/// 结果带 TTL 缓存（[`SYSTEM_PROXY_CACHE_TTL`]）：`reg query` 要起一个子进程，
+/// 每次提问都同步跑一次会拖慢答案链路。缓存由 [`invalidate_system_proxy_cache`]
+/// 在配置保存后失效，保证「改了代理设置立即生效」。
 pub fn detect_system_proxy() -> Option<String> {
+    if let Some(cached) = cached_system_proxy() {
+        return cached;
+    }
+    let detected = detect_system_proxy_uncached();
+    let mut guard = SYSTEM_PROXY_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some((Instant::now(), detected.clone()));
+    detected
+}
+
+/// 系统代理探测结果的缓存时长。
+///
+/// 5 分钟：代理软件改端口是低频动作，而每次 `reg query` 都要起一个子进程；
+/// 配合「保存配置即失效」，用户改完设置点保存后下一次请求就会重新探测。
+const SYSTEM_PROXY_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// 缓存：(探测时刻, 探测结果)。`Some(None)` 表示「已缓存：没有系统代理」。
+static SYSTEM_PROXY_CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+
+/// 缓存条目是否仍新鲜（抽成纯函数便于单测 TTL 边界）。
+fn cache_entry_fresh(cached_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(cached_at) < SYSTEM_PROXY_CACHE_TTL
+}
+
+/// 读系统代理缓存；未缓存或已过期返回 `None`（`Some(None)` = 已缓存「无代理」）。
+pub fn cached_system_proxy() -> Option<Option<String>> {
+    let guard = SYSTEM_PROXY_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (cached_at, value) = guard.as_ref()?;
+    cache_entry_fresh(*cached_at, Instant::now()).then(|| value.clone())
+}
+
+/// 清空系统代理缓存。配置保存后调用：让新的代理设置立即生效。
+pub fn invalidate_system_proxy_cache() {
+    let mut guard = SYSTEM_PROXY_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+}
+
+/// 真正执行 `reg query` 的探测（不做缓存）。
+fn detect_system_proxy_uncached() -> Option<String> {
     #[cfg(windows)]
     {
         use std::process::Command;
@@ -163,6 +219,24 @@ pub fn detect_system_proxy() -> Option<String> {
     {
         None
     }
+}
+
+/// 异步路径的生效代理：缓存命中时零阻塞；未命中时把 `reg query` 挪到独立线程，
+/// 不在 async 热路径上同步等待子进程。
+pub async fn effective_proxy_url_async(mode: ProxyMode, manual_url: &str) -> Option<String> {
+    if mode != ProxyMode::System {
+        return effective_proxy_url(mode, manual_url);
+    }
+    if let Some(cached) = cached_system_proxy() {
+        return cached;
+    }
+    // hint-core 的 tokio 只开了 sync/time，没有 rt 的 spawn_blocking；
+    // 用一次性线程 + oneshot 达到同样的「不阻塞执行器」效果（TTL 内只发生一次）。
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(detect_system_proxy());
+    });
+    rx.await.ok().flatten()
 }
 
 /// 按设置算出**生效的代理 URL**（唯一真源，供两个 HTTP 客户端共用）。
@@ -276,5 +350,58 @@ mod tests {
             serde_json::from_str::<ProxyMode>("\"system\"").expect("应能解析"),
             ProxyMode::System
         );
+        // 未知值不让整份配置失败：落回默认（System）而不是报错。
+        assert_eq!(
+            serde_json::from_str::<ProxyMode>("\"quantum\"").expect("未知值应落默认"),
+            ProxyMode::System
+        );
+    }
+
+    /// TTL 边界：到期即失效（开区间），未到期保持命中。
+    #[test]
+    fn cache_ttl_expires_at_boundary() {
+        let cached_at = Instant::now();
+        assert!(cache_entry_fresh(cached_at, cached_at));
+        assert!(cache_entry_fresh(
+            cached_at,
+            cached_at + SYSTEM_PROXY_CACHE_TTL - Duration::from_secs(1)
+        ));
+        assert!(
+            !cache_entry_fresh(cached_at, cached_at + SYSTEM_PROXY_CACHE_TTL),
+            "恰好到期就该重新探测"
+        );
+        assert!(!cache_entry_fresh(
+            cached_at,
+            cached_at + SYSTEM_PROXY_CACHE_TTL + Duration::from_secs(1)
+        ));
+    }
+
+    /// 缓存可读写、可失效（设置保存后必须能立即重新探测）。
+    #[test]
+    fn cache_is_invalidated_explicitly() {
+        // 先写入一条（不经过 reg query，避免测试依赖系统状态）。
+        {
+            let mut guard = SYSTEM_PROXY_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some((Instant::now(), Some("http://127.0.0.1:7890".into())));
+        }
+        assert_eq!(
+            cached_system_proxy(),
+            Some(Some("http://127.0.0.1:7890".to_string())),
+            "刚写入的缓存应命中"
+        );
+        invalidate_system_proxy_cache();
+        assert_eq!(cached_system_proxy(), None, "失效后应重新探测");
+
+        // 「已缓存无代理」也是有效缓存（避免每次提问都重新跑 reg query）。
+        {
+            let mut guard = SYSTEM_PROXY_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some((Instant::now(), None));
+        }
+        assert_eq!(cached_system_proxy(), Some(None));
+        invalidate_system_proxy_cache();
     }
 }

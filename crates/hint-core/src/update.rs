@@ -28,6 +28,44 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
 /// 下载安装包的超时（8.4 MB 在慢网下也要给足）。
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// 安装包大小上限。下载时**逐块**累计校验，超限即中止并删除 `.part`，
+/// 避免被指向超大文件时把磁盘写满（命令层还有一道下载后兜底）。
+const MAX_INSTALLER_BYTES: u64 = 150 * 1024 * 1024;
+
+/// 更新链路允许访问的主机（精确匹配）。
+///
+/// 重定向逐跳校验：GitHub Releases 的下载会从 `github.com` 跳转到
+/// `objects.githubusercontent.com`（以及若干 `*.githubusercontent.com` 变体）。
+/// 只放行这些，即使上游被投毒把 Location 指到攻击者主机也会被拒。
+const UPDATE_ALLOWED_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+    "codeload.github.com",
+];
+
+/// 主机是否在更新链路的允许集合内。抽成纯函数便于单测。
+fn host_allowed(host: Option<&str>) -> bool {
+    matches!(host, Some(h) if UPDATE_ALLOWED_HOSTS.contains(&h))
+}
+
+/// 逐跳校验重定向目标：只跟随指向允许主机的跳转，且限制跳数。
+fn update_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("更新下载重定向次数过多");
+        }
+        if host_allowed(attempt.url().host_str()) {
+            attempt.follow()
+        } else {
+            let url = attempt.url().to_string();
+            attempt.error(format!("更新下载拒绝重定向到非允许的主机：{url}"))
+        }
+    })
+}
+
 /// 发现的新版本。
 ///
 /// 需要 `Serialize`：它直接作为 Tauri 命令的返回值过 IPC。字段统一 camelCase
@@ -66,23 +104,93 @@ struct Asset {
     browser_download_url: String,
 }
 
-/// 把 `v1.2.3` / `1.2.3` 解析成可比较的三段数字。
+/// 解析后的版本号：最多四段数字 + 可选预发布后缀。
 ///
-/// 解析失败返回 `None`（调用方据此跳过更新，绝不在版本号格式异常时把用户卡在
-/// 「强制更新」界面里）。
-fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let mut parts = trimmed.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    // 第三段可能带后缀（1.2.3-beta），取数字前缀。
-    let patch_raw = parts.next()?;
-    let digits: String = patch_raw
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    let patch = digits.parse::<u64>().ok()?;
-    Some((major, minor, patch))
+/// ## 为什么不是「三段数字」
+///
+/// 旧实现只取三段、第三段截数字前缀：`1.2.3.4` 与 `1.2.3` 会判成相等（漏更），
+/// `1.2.3-beta` 与 `1.2.3-alpha` 也会判成相等（漏更）。这里按 semver 口径
+/// 比较：四段逐段比；预发布后缀按段比较，正式版恒大于同号预发布版。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Version {
+    parts: [u64; 4],
+    prerelease: Option<String>,
+}
+
+impl Version {
+    /// 解析 `v1.2.3` / `1.2.3.4` / `1.2.3-beta.1`；解析失败返回 `None`
+    /// （调用方据此跳过更新，绝不在版本号格式异常时把用户卡住）。
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+        let (core, prerelease) = match trimmed.split_once('-') {
+            Some((core, pre)) => (core, Some(pre.to_string())),
+            None => (trimmed, None),
+        };
+        let mut parts = [0u64; 4];
+        let mut count = 0usize;
+        for (index, segment) in core.split('.').enumerate() {
+            // 最多四段；3–4 段纯数字才认（"1.1" 这类残缺版本判为无法解析）。
+            if index >= 4 {
+                return None;
+            }
+            if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            parts[index] = segment.parse().ok()?;
+            count += 1;
+        }
+        if count < 3 {
+            return None;
+        }
+        Some(Self { parts, prerelease })
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        self.parts
+            .cmp(&other.parts)
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                // 正式版 > 预发布版：1.2.3 比 1.2.3-beta 新（与 semver 一致）。
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => compare_prerelease(a, b),
+            })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// 预发布后缀比较：逐段比，纯数字段按数值、其余按字典序；数字段小于字母段
+/// （semver：`alpha.2 < alpha.beta`，`alpha < alpha.1`）。
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+        }
+    }
 }
 
 /// 新版本是否比当前版本更新。
@@ -90,7 +198,7 @@ fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
 /// 只认「严格更大」：相同或更旧都不更新，避免用户手动装了测试版之后被「降级」
 /// 回正式版。
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    match (parse_version(latest), parse_version(current)) {
+    match (Version::parse(latest), Version::parse(current)) {
         (Some(latest), Some(current)) => latest > current,
         // 任何一边解析不出来都不更新（宁可漏更，不可卡死）。
         _ => false,
@@ -155,6 +263,12 @@ pub fn installer_dest_name(installer_name: &str) -> Result<String, String> {
 ///
 /// 这是临时目录，正常情况下不该有子目录。万一有（用户误放），留给用户——
 /// 清理工具最忌讳「顺手删了不该删的东西」。
+///
+/// ## 只删自己下载的文件
+///
+/// 旧实现「是文件就删」：临时目录里任何用户/其它程序的文件都会被顺手清掉。
+/// 现在按文件名模式（`hint_*_x64-setup.exe` / `.part`）判断归属，不是本程序
+/// 下载的一律不动。
 pub fn prune_stale_installers(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         // 目录不存在是首次运行的正常状态，不是错误。
@@ -162,10 +276,28 @@ pub fn prune_stale_installers(dir: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if is_own_installer_file(name) {
             let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+/// 文件名是否为本程序下载的安装包 / 半截下载。
+///
+/// 实际产物形如 `hint_1.1.123_x64-setup.exe`；`download_installer` 的 `.part`
+/// 由 `with_extension("part")` 生成，即 `hint_1.1.123_x64-setup.part`
+/// （历史版本还可能留下 `.exe.part`）。
+fn is_own_installer_file(name: &str) -> bool {
+    name.starts_with("hint_")
+        && (name.ends_with("_x64-setup.exe")
+            || name.ends_with("_x64-setup.part")
+            || name.ends_with("_x64-setup.exe.part"))
 }
 
 /// 多久之内不重复查更新。
@@ -207,6 +339,7 @@ impl UpdateCheckCache {
 fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(CHECK_TIMEOUT)
+        .redirect(update_redirect_policy())
         .user_agent("hint-updater");
     if let Some(url) = proxy.filter(|url| !url.trim().is_empty()) {
         match reqwest::Proxy::all(url) {
@@ -305,6 +438,16 @@ pub async fn download_installer(
     if !response.status().is_success() {
         return Err(format!("下载安装包失败：HTTP {}", response.status()));
     }
+    // 服务端若声明了 Content-Length，先按它预判，省得白写一遍再删。
+    if let Some(len) = response.content_length() {
+        if len > MAX_INSTALLER_BYTES {
+            return Err(format!(
+                "安装包大小 {} MB 超出上限（{} MB），已拒绝下载",
+                len / 1024 / 1024,
+                MAX_INSTALLER_BYTES / 1024 / 1024
+            ));
+        }
+    }
 
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("创建下载目录失败：{error}"))?;
@@ -318,9 +461,18 @@ pub async fn download_installer(
         .await
         .map_err(|error| format!("下载中断：{error}"))?
     {
+        written += chunk.len() as u64;
+        // 逐块校验：Content-Length 可能缺失或撒谎，写盘前就拦住，避免磁盘被填满。
+        if written > MAX_INSTALLER_BYTES {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            return Err(format!(
+                "安装包大小超出上限（{} MB），下载已中止",
+                MAX_INSTALLER_BYTES / 1024 / 1024
+            ));
+        }
         file.write_all(&chunk)
             .map_err(|error| format!("写入安装包失败：{error}"))?;
-        written += chunk.len() as u64;
     }
     file.flush()
         .map_err(|error| format!("刷新安装包失败：{error}"))?;
@@ -337,6 +489,35 @@ pub async fn download_installer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 重定向目标主机白名单：只放行 GitHub 更新链路的主机，其余一律拒绝。
+    ///
+    /// ## 为什么需要
+    ///
+    /// 更新包 URL 由前端回传，重定向目标壳层拿不到。若不在下载器里逐跳校验，
+    /// 一个把 Location 指到攻击者主机的响应就能让客户端下载并安装任意 exe。
+    #[test]
+    fn redirect_host_allowlist_is_exact() {
+        // GitHub 更新链路会经过的主机都应放行
+        for ok in [
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "api.github.com",
+        ] {
+            assert!(host_allowed(Some(ok)), "应放行：{ok}");
+        }
+        // 攻击者/相似域名/缺失主机名一律拒绝
+        for bad in [
+            "evil.example.com",
+            "github.com.evil.net",
+            "notgithub.com",
+            "raw.githubusercontent.com",
+        ] {
+            assert!(!host_allowed(Some(bad)), "必须拒绝：{bad}");
+        }
+        assert!(!host_allowed(None), "缺失主机名必须拒绝");
+    }
 
     /// 安装包目标文件名的校验：穿越被剥掉、绝对路径被剥成末段、空名被拒绝。
     ///
@@ -436,8 +617,11 @@ mod tests {
         let setup = dir.join("hint_1.0.0_x64-setup.exe");
         let part = dir.join("hint_1.1.0_x64-setup.exe.part");
         let keep = dir.join("我的重要文件");
+        // 目录里不属于本程序的文件：绝不能被顺手删掉。
+        let foreign = dir.join("别人的文件.txt");
         std::fs::write(&setup, b"fake installer").expect("写 setup");
         std::fs::write(&part, b"half").expect("写 part");
+        std::fs::write(&foreign, b"user data").expect("写无关文件");
         // 子目录不该被递归删——万一是用户误放的
         std::fs::create_dir_all(&keep).expect("建子目录");
         std::fs::write(keep.join("inside.txt"), b"x").expect("写子目录文件");
@@ -448,8 +632,33 @@ mod tests {
         assert!(!part.exists(), "半截下载该被删掉：{part:?}");
         assert!(keep.exists(), "子目录不该被删：{keep:?}");
         assert!(keep.join("inside.txt").exists(), "子目录里的文件不该被动");
+        assert!(
+            foreign.exists(),
+            "只该删自己下载的安装包，无关文件必须保留：{foreign:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 归属判据：本程序产物删，其它文件一律不删。
+    #[test]
+    fn installer_file_pattern_only_matches_own_downloads() {
+        for own in [
+            "hint_1.1.123_x64-setup.exe",
+            "hint_1.1.123_x64-setup.part",
+            "hint_1.1.123_x64-setup.exe.part",
+        ] {
+            assert!(is_own_installer_file(own), "{own} 应判为本程序产物");
+        }
+        for foreign in [
+            "别人的文件.txt",
+            "hint.exe",
+            "setup.exe",
+            "other_1.0.0_x64-setup.exe",
+            "hint_notes.md",
+        ] {
+            assert!(!is_own_installer_file(foreign), "{foreign} 不该被判为归属");
+        }
     }
 
     /// 目录不存在时不能 panic（首次运行就是这个状态）。
@@ -538,6 +747,28 @@ mod tests {
         // 第三段带后缀时取数字前缀。
         assert!(is_newer("1.1.32-beta", "1.1.31"));
         assert!(!is_newer("1.1.32-beta", "1.1.32"));
+    }
+
+    /// 四段版本号必须逐段比较（`1.2.3.4` > `1.2.3`）。
+    ///
+    /// 旧实现只取前三段：`1.2.3.4` 与 `1.2.3` 判成相等 → 漏更。
+    #[test]
+    fn version_compare_handles_four_segments() {
+        assert!(is_newer("1.2.3.4", "1.2.3"));
+        assert!(is_newer("1.2.4.0", "1.2.3.9"));
+        assert!(!is_newer("1.2.3.0", "1.2.3"));
+        assert!(!is_newer("1.2.3.4", "1.2.3.4"));
+        // 五段不认（无法判断 → 不更新）。
+        assert!(!is_newer("1.2.3.4.5", "1.2.3"));
+    }
+
+    /// 预发布后缀按段比较：alpha < alpha.1 < beta；正式版 > 同号预发布版。
+    #[test]
+    fn version_compare_orders_prerelease_suffixes() {
+        assert!(is_newer("1.2.3-beta", "1.2.3-alpha"));
+        assert!(is_newer("1.2.3-alpha.2", "1.2.3-alpha"));
+        assert!(is_newer("1.2.3", "1.2.3-beta"));
+        assert!(!is_newer("1.2.3-beta", "1.2.3"));
     }
 
     #[test]

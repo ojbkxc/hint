@@ -209,6 +209,15 @@ pub fn virtual_screen_region() -> Region {
     Region::default()
 }
 
+/// `GetDIBits` 的返回值是否覆盖了请求的**全部**扫描行。
+///
+/// 只判 `scanned == 0` 会把「只读到一半」当成成功：用户拿到一张下半截全黑
+/// 的截图，编码、上传、识别全链路都不报错，问题在很远的地方才暴露。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dib_scan_complete(scanned: i32, height: i32) -> bool {
+    height > 0 && scanned == height
+}
+
 /// 平台层失败的统一入口：文案一定要中文、一定要说得清是哪一步。
 fn platform(message: impl Into<String>) -> CaptureError {
     CaptureError::Platform(message.into())
@@ -369,8 +378,10 @@ mod win32 {
                 &mut info,
                 Gdi::DIB_RGB_COLORS,
             );
-            if scanned == 0 {
-                return Err(platform("读取截图像素失败（GetDIBits）"));
+            if !super::dib_scan_complete(scanned, height) {
+                return Err(platform(format!(
+                    "读取截图像素失败（GetDIBits 只读到 {scanned}/{height} 行）"
+                )));
             }
             Ok(pixels)
         }
@@ -600,6 +611,18 @@ mod tests {
         // 屏幕指标拿不到时是零尺寸，必须报错，而不是返回一张 0×0 的图。
         let blind = clamp_region(rect(0, 0, 10, 10), rect(0, 0, 0, 0));
         assert!(matches!(blind, Err(CaptureError::OutOfBounds)));
+    }
+
+    /// `GetDIBits` 只读到一部分扫描行时必须报错，而不是拿半张黑图当成功。
+    ///
+    /// 旧判据 `scanned == 0` 会放过「读到一半」：用户拿到下半截全黑的截图，
+    /// 编码/上传/识别全链路不报错，问题在很远的地方才暴露。
+    #[test]
+    fn dib_scan_must_cover_all_lines() {
+        assert!(dib_scan_complete(100, 100));
+        assert!(!dib_scan_complete(0, 100), "一行没读到必须报错");
+        assert!(!dib_scan_complete(50, 100), "只读到一半必须报错");
+        assert!(!dib_scan_complete(100, 0), "零高度不是有效请求");
     }
 
     #[test]

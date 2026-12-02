@@ -9,7 +9,7 @@ use crate::lock;
 use crate::{AudioChunk, AudioConfig, Channel, Levels};
 use hint_core::audio::{
     JointChannel, JointSpeechState, JointSpeechTracker, JointSpeechTransition, PhoneTurnConfig,
-    PhoneTurnTracker, PhoneTurnRole, SPEECH_RMS, SpeechEdgeDetector, apply_noise_gate,
+    PhoneTurnRole, PhoneTurnTracker, SPEECH_RMS, SpeechEdgeDetector, apply_noise_gate,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -157,17 +157,18 @@ impl Runtime {
         };
 
         // 喂静默轮换状态机：逐块用真实说话状态推进，闭段时机与角色由它决定。
-        let _closed = {
+        //
+        // 角色必须在**同一次加锁**里读回：`set_answering` 会从作答线程并发改
+        // 状态，分两次加锁会让这条边用到「on_audio 之后、读角色之前」被改掉的
+        // 角色——「我」轮的语音可能被标成面试官段，触发一次无意义的作答。
+        let role = {
             let mut phone = lock(&self.phone);
-            phone.on_audio(chunk_ms, speaking, now_ms)
+            let _closed = phone.on_audio(chunk_ms, speaking, now_ms);
+            phone.current_role()
         };
 
         // 只在真实状态迁移时回调 speech-edge，channel/joint 取轮换后的角色。
         if let Some(speaking) = edge {
-            let role = {
-                let phone = lock(&self.phone);
-                phone.current_role()
-            };
             // 电话模式单通道：角色决定这条边归谁——「我」轮用 Me，其余（含静默
             // 兜底）用 Interviewer。会话层据此更新当前段角色标签。
             let channel = match role {
@@ -412,7 +413,7 @@ mod tests {
 
         let loud = vec![0.5f32; 512];
         let quiet = vec![0.0f32; 512];
-        let mut push = |samples: &[f32]| {
+        let push = |samples: &[f32]| {
             runtime.publish_chunk(AudioChunk {
                 channel: Channel::Me,
                 samples: samples.to_vec(),

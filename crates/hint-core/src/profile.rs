@@ -273,7 +273,7 @@ impl Profile {
         // —— 常驻段 ——
         let mut always_used = 0usize;
         for fact in self.facts.iter().filter(|f| f.kind.is_always_included()) {
-            let cost = fact.char_len() + 1;
+            let cost = line_cost(&result.always, fact);
             if always_used + cost > ALWAYS_CHAR_BUDGET {
                 // 基本信息还没出现时不能停：先保证 Basics 至少有一条。
                 if !result.always.is_empty() {
@@ -320,7 +320,7 @@ impl Profile {
         let mut used = 0usize;
         for (index, _) in scored {
             let fact = &self.facts[index];
-            let cost = fact.char_len() + 1;
+            let cost = line_cost(&result.matched, fact);
             if used + cost > RETRIEVED_CHAR_BUDGET {
                 // 装不下就停：跳过这条继续试更短的，可能还能塞一条小的。
                 continue;
@@ -331,6 +331,21 @@ impl Profile {
 
         result
     }
+}
+
+/// 一条事实连同「首次出现的小节标题」的预算成本（字符）。
+///
+/// 预算检查必须与 [`push_line`] 的实际写入同口径：小节标题（`[项目]\n`）
+/// 也占预算。旧实现只算 `char_len + 1`，每条带标题的条目都会比预算多算
+/// 3 + 标题字数——条目多时检索段可能悄悄超出 `RETRIEVED_CHAR_BUDGET`。
+fn line_cost(out: &str, fact: &Fact) -> usize {
+    let header = fact.kind.section();
+    let header_cost = if !header.is_empty() && !out.contains(&format!("[{header}]")) {
+        header.chars().count() + 3
+    } else {
+        0
+    };
+    fact.char_len() + 1 + header_cost
 }
 
 /// 追加一行事实；`Basics` 不加小节标题，其余类型首次出现时加。
@@ -452,7 +467,16 @@ fn tokenize_core(text: &str) -> Vec<String> {
     let mut cjk: Vec<char> = Vec::new();
 
     let flush_ascii = |run: &mut String, out: &mut Vec<String>| {
-        if run.chars().count() >= 2 {
+        let count = run.chars().count();
+        // 单字符 ASCII 默认丢弃（「a」「b」是噪声），但单个**大写**字母通常是
+        // 语言名（C / R），保留才有意义。I / A 是英文常用词（「How do I…」），
+        // 保留会让 "i" 以子串形式命中几乎所有英文正文，仍按噪声丢弃。
+        let keep_single = count == 1
+            && run
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase() && !matches!(ch, 'I' | 'A'));
+        if count >= 2 || keep_single {
             out.push(run.to_lowercase());
         }
         run.clear();

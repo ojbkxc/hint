@@ -46,14 +46,17 @@ pub struct SpeechClip {
 /// 补录并诱发幻觉。
 pub fn split_into_speech_clips(frames: &[PcmFrame], opts: &ClipOptions) -> Vec<SpeechClip> {
     let mut clips = Vec::new();
-    let mut current: Vec<PcmFrame> = Vec::new();
+    // 只持有帧的引用：旧实现把每一帧整份 clone 进 `current`（含 samples Vec），
+    // 成段时再把样本复制进输出——同一段音频在内存里存在三份。现在帧只借不拷，
+    // 样本只在最终成段时复制一次。
+    let mut current: Vec<&PcmFrame> = Vec::new();
     let mut speech_ms = 0u64;
     let mut silence_ms = 0u64;
     let mut current_ms = 0u64;
 
     for frame in frames {
         let loud = frame.rms >= opts.speech_rms;
-        current.push(frame.clone());
+        current.push(frame);
         current_ms += frame.dur_ms;
         if loud {
             speech_ms += frame.dur_ms;
@@ -87,7 +90,7 @@ pub fn split_into_speech_clips(frames: &[PcmFrame], opts: &ClipOptions) -> Vec<S
 
 fn flush(
     clips: &mut Vec<SpeechClip>,
-    current: &mut Vec<PcmFrame>,
+    current: &mut Vec<&PcmFrame>,
     speech_ms: &mut u64,
     silence_ms: &mut u64,
     current_ms: &mut u64,

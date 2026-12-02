@@ -30,7 +30,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 
 /// 一个 QA 块的类型。
 ///
@@ -136,6 +136,42 @@ impl QaCounts {
     }
 }
 
+/// 解析一致性统计：源文档编号是否连续、空答案比例。
+///
+/// ## 为什么需要
+///
+/// 解析器对格式做了若干**硬编码假设**（章节只认中文数字到「十二」、问答块
+/// 重新全局编号、第十二章固定当检查清单）。源文档偏离这些假设时，解析不会
+/// 报错，而是安静地切出错误的块——用户只看到「导入成功 N 条」，不知道切坏了。
+///
+/// 这里在解析后做一致性校验，把异常统计暴露给界面（`QaLibraryImport.summary`），
+/// 由前端提示用户检查源文档格式。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaParseStats {
+    /// 源文档问题编号是否连续（问答块从 1 起逐条 +1；第十二章清单从 1 起）。
+    pub numbering_continuous: bool,
+    /// 编号断点数（0 = 连续）。
+    pub numbering_gaps: usize,
+    /// 答案正文为空的问答块数（切块正确时不应出现）。
+    pub empty_answers: usize,
+    /// 空答案占比（0.0–1.0）；没有问答块时为 0。
+    pub empty_answer_ratio: f32,
+}
+
+impl Default for QaParseStats {
+    /// 旧库文件（没有 `parseStats` 字段）反序列化时用：视为「连续、无空答案」，
+    /// 不误报。
+    fn default() -> Self {
+        Self {
+            numbering_continuous: true,
+            numbering_gaps: 0,
+            empty_answers: 0,
+            empty_answer_ratio: 0.0,
+        }
+    }
+}
+
 /// 整份题库。**必须 `camelCase`**（同上：IPC / 库文件往返）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,6 +179,10 @@ pub struct QaLibrary {
     pub doc_id: String,
     pub source_file: String,
     pub chunks: Vec<QaChunk>,
+    /// 解析一致性统计（编号连续性 / 空答案比例）。旧库文件没有此字段时取默认
+    /// （视为连续、无空答案，不误报）。
+    #[serde(default)]
+    pub parse_stats: QaParseStats,
 }
 
 impl QaLibrary {
@@ -394,8 +434,14 @@ impl QaKeywordIndex {
             }
             candidates.push((chunk, score));
         }
-        // 稳定排序：分数相同时保持原顺序（题库顺序有意义）。
-        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // 分数降序；同分按块下标升序。candidates 来自 HashMap 迭代，跨进程顺序
+        // 不保证——只靠「稳定排序」会保留随机的迭代顺序，同一问题在不同次启动
+        // 可能注入不同的同分块。用块下标做 tie-break 保证确定性。
+        candidates.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
 
         // —— 兜底③ 同主题去重：同一 theme_tags 只留最高分 1-2 条 ——
         let mut kept: Vec<(usize, f32)> = Vec::new();
@@ -409,9 +455,15 @@ impl QaKeywordIndex {
             }
         }
 
-        // —— 按 top_k 与预算裁剪 ——
+        // —— 按预算与 top_k 裁剪 ——
+        //
+        // 先预算后 top_k：装不下的块跳过、**不占 top_k 名额**——否则一个超长的
+        // 高分块会把名额用光，后面本来装得下的短块反而进不来。
         let mut used = 0usize;
-        for (chunk_idx, _) in kept.into_iter().take(top_k) {
+        for (chunk_idx, _) in kept {
+            if result.matched_indices.len() >= top_k {
+                break;
+            }
             let chunk = &self.library.chunks[chunk_idx];
             let line = format_qa_line(chunk);
             let cost = line.chars().count() + 1;
@@ -531,6 +583,13 @@ pub fn fingerprint_of(path: &Path) -> Option<SourceFingerprint> {
     })
 }
 
+/// 保存 QA 库文件的临时文件序号。
+///
+/// 与 `Settings::save` 同一思路：两个保存请求并发时（前端连点保存、设置页与
+/// 命令层同时保存）不会互相覆盖临时文件，也不会因为第一个请求已经 rename 走
+/// 而让第二个报「文件不存在」。固定名 `json.tmp` 在高频保存下会互踩。
+static QA_TEMP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// 原子写入 QA 库文件：临时文件 + rename，与 `Settings::save` 同思路。
 ///
 /// Windows 的 rename 不能覆盖已存在的目标：重试若干次，仍失败则退回复制覆盖，
@@ -554,7 +613,8 @@ pub fn save_qa_index(
         source_fingerprint: source_path.and_then(fingerprint_of),
     };
     let json = serde_json::to_string_pretty(&file)?;
-    let temp = path.with_extension("json.tmp");
+    let seq = QA_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_extension(format!("json.tmp{seq}"));
     if let Err(error) = std::fs::write(&temp, json) {
         // 写盘失败清掉半截临时文件，不留垃圾。
         let _ = std::fs::remove_file(&temp);
@@ -576,6 +636,55 @@ pub fn save_qa_index(
 pub fn load_qa_index(path: impl AsRef<Path>) -> Result<QaLibraryFile> {
     let raw = std::fs::read_to_string(path.as_ref())?;
     Ok(serde_json::from_str(&raw)?)
+}
+
+/// 已构建索引的缓存项。
+struct CachedIndex {
+    path: std::path::PathBuf,
+    fingerprint: SourceFingerprint,
+    index: std::sync::Arc<QaKeywordIndex>,
+}
+
+/// 索引缓存：(路径, 源文件指纹) → 索引。
+///
+/// ## 为什么需要
+///
+/// 装配层（`Settings::system_prompt_for`）此前**每个问题**都同步读一遍
+/// `qa_index.json` 并重建倒排索引——库大时这段开销直接加在每次提问的链路上。
+/// 索引只取决于库文件内容，按 `(path, mtime, size)` 缓存即可：文件重新导入
+/// （指纹变化）或配置换了路径时自动重建；设置项（预算 / top-k / 阈值）变化
+/// 不影响索引本体，无需失效。
+static INDEX_CACHE: std::sync::Mutex<Option<CachedIndex>> = std::sync::Mutex::new(None);
+
+/// 加载 QA 库并构建关键词索引，按 `(path, mtime, size)` 缓存。
+///
+/// 返回 `None`：文件 stat 不到 / 读取或解析失败 / 库为空。线程安全（内部
+/// `Mutex`）；命中缓存时只做一次 stat，不读文件、不重建索引。公开 API 不变，
+/// 装配层用它替代「每问一读一建」。
+pub fn load_cached_index(path: &Path) -> Option<std::sync::Arc<QaKeywordIndex>> {
+    use std::sync::Arc;
+
+    let fingerprint = fingerprint_of(path)?;
+    let mut guard = INDEX_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = guard.as_ref()
+        && cached.path == path
+        && cached.fingerprint == fingerprint
+    {
+        return Some(Arc::clone(&cached.index));
+    }
+    let file = load_qa_index(path).ok()?;
+    if file.library.is_empty() {
+        return None;
+    }
+    let index = Arc::new(build_keyword_index(file.library));
+    *guard = Some(CachedIndex {
+        path: path.to_path_buf(),
+        fingerprint,
+        index: Arc::clone(&index),
+    });
+    Some(index)
 }
 
 /// 对比已落盘的 qa_index 文件与源文件是否过期。
@@ -607,6 +716,11 @@ pub struct QaLibrarySummary {
     pub always_chars: usize,
     /// 全库块正文总字符数（预算口径）。
     pub total_chars: usize,
+    /// 解析一致性统计（编号连续性 / 空答案比例）。
+    ///
+    /// 经 [`QaLibraryImport::summary`] 暴露给前端：异常时提示用户检查源文档格式。
+    #[serde(default)]
+    pub parse_stats: QaParseStats,
 }
 
 /// 由库本体构建摘要。`source_path` 是源文件完整路径（仅记录，不校验存在）。
@@ -622,6 +736,7 @@ pub fn qa_library_summary(library: &QaLibrary, source_path: &str) -> QaLibrarySu
         header_count: counts.header,
         always_chars: library.always_text().chars().count(),
         total_chars: library.chunks.iter().map(|c| c.content_char_len()).sum(),
+        parse_stats: library.parse_stats,
     }
 }
 
@@ -648,15 +763,15 @@ pub struct QaLibrarySaved {
 // 解析
 // ---------------------------------------------------------------------------
 
-/// 从**字节**解析（处理 utf-8-sig：剥掉开头的 UTF-8 BOM `EF BB BF`）。
+/// 从**字节**解析（编码识别与 [`crate::import::decode_text`] 同一口径）。
 ///
-/// 这是「读文件」的推荐入口——源文件带 BOM，`std::str::from_utf8` 直接读会保留
-/// `\u{feff}`，污染第一行。这里先剥字节级 BOM 再解码。
+/// 这是「读文件」的推荐入口：源文件可能带 UTF-8 BOM（黄金语料就是），也可能是
+/// 中文 Windows 上 GBK 编码的老 txt，甚至记事本存的 UTF-16。直接按 UTF-8 解
+/// 会把 GBK 文件判成「不是合法 UTF-8」整份拒绝——这里复用资料导入的解码链：
+/// UTF-16 BOM → UTF-8（剥 BOM）→ GBK → 有损 UTF-8 兜底。
 pub fn parse_qa_bytes(bytes: &[u8], doc_id: &str, source_file: &str) -> Result<QaLibrary> {
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes)
-        .map_err(|e| CoreError::Api(format!("面试题文件不是合法 UTF-8：{e}")))?;
-    Ok(parse_qa_document(text, doc_id, source_file))
+    let text = crate::import::decode_text(bytes);
+    Ok(parse_qa_document(&text, doc_id, source_file))
 }
 
 /// 从文件解析（读字节 → [`parse_qa_bytes`]，自动处理 BOM）。`source_file` 取文件名。
@@ -703,6 +818,12 @@ pub fn parse_qa_document(raw: &str, doc_id: &str, source_file: &str) -> QaLibrar
     let mut chunks: Vec<QaChunk> = Vec::new();
     // 全局问题号：只在问答块上自增，跨第 1–11 章连续编号 1..=133。
     let mut global_no: u32 = 0;
+    // 源文档编号一致性：按文档里写的编号核对（问答块跨第 1–11 章连续递增，
+    // 第十二章清单从 1 起），与重排后的全局号分开统计。
+    let mut numbering_gaps = 0usize;
+    let mut expected_raw_no: u32 = 1;
+    // 答案正文为空的问答块数。
+    let mut empty_answers = 0usize;
 
     // 2) 头部整理原则：第一个章节标题之前的所有非空行。
     let header_end = chapters.first().map(|c| c.line).unwrap_or(lines.len());
@@ -750,6 +871,14 @@ pub fn parse_qa_document(raw: &str, doc_id: &str, source_file: &str) -> QaLibrar
 
         if chapter.index == 12 {
             // 第十二章 = 检查清单：合成 1 块，条目用复合键 12-x。
+            // 源编号按 1..n 核对（正文编号从 1 重启是这一章的正常形态）。
+            let mut expected_item_no = 1u32;
+            for item in &items {
+                if item.no != expected_item_no {
+                    numbering_gaps += 1;
+                }
+                expected_item_no = item.no.saturating_add(1);
+            }
             let checklist_items: Vec<ChecklistItem> = items
                 .iter()
                 .map(|item| ChecklistItem {
@@ -777,6 +906,14 @@ pub fn parse_qa_document(raw: &str, doc_id: &str, source_file: &str) -> QaLibrar
         } else {
             // 第一至十一章 = 一问一答，每个问题一块。
             for item in items {
+                if item.no != expected_raw_no {
+                    numbering_gaps += 1;
+                }
+                // 断点后按源文档的下一个号重新对齐：连续错乱只记一次，不连锁计数。
+                expected_raw_no = item.no.saturating_add(1);
+                if item.answers.is_empty() {
+                    empty_answers += 1;
+                }
                 global_no += 1;
                 chunks.push(QaChunk {
                     doc_id: doc_id.to_string(),
@@ -794,10 +931,29 @@ pub fn parse_qa_document(raw: &str, doc_id: &str, source_file: &str) -> QaLibrar
         }
     }
 
+    let parse_stats = QaParseStats {
+        numbering_continuous: numbering_gaps == 0,
+        numbering_gaps,
+        empty_answers,
+        empty_answer_ratio: if global_no == 0 {
+            0.0
+        } else {
+            empty_answers as f32 / global_no as f32
+        },
+    };
+    if !parse_stats.numbering_continuous || parse_stats.empty_answers > 0 {
+        tracing::warn!(
+            gaps = parse_stats.numbering_gaps,
+            empty_answers = parse_stats.empty_answers,
+            "面试题解析发现源文档编号不连续或存在空答案，请检查文档格式（章节应为「一、」…「十二、」，问题行应为「1. 题面」）"
+        );
+    }
+
     QaLibrary {
         doc_id: doc_id.to_string(),
         source_file: source_file.to_string(),
         chunks,
+        parse_stats,
     }
 }
 
@@ -1607,5 +1763,130 @@ mod tests {
                 .sum::<usize>()
         );
         assert_eq!(summary.chunk_count, counts.total());
+    }
+
+    // ---- 确定性 / 编码回退 / 解析一致性 / 索引缓存 ----
+
+    /// 同分候选的顺序必须确定：按块下标升序，不随 HashMap 迭代顺序漂移。
+    ///
+    /// ## 为什么需要
+    ///
+    /// `candidates` 来自 `scores: HashMap` 的迭代，顺序跨进程不保证。只做
+    /// 「稳定排序」会保留这个随机顺序——同一问题在不同次启动可能注入不同的
+    /// 同分块，用户看到前后两次回答引用了不同资料，却没有任何代码改动。
+    #[test]
+    fn equal_score_candidates_are_ordered_by_chunk_index() {
+        // 两章各一条内容完全相同的问答 → 打分相同；主题标签不同，不会被去重。
+        let doc =
+            "一、甲章\n\n1. 相同问题？\n相同答案。\n\n二、乙章\n\n2. 相同问题？\n相同答案。\n";
+        let lib = parse_qa_document(doc, "d", "s");
+        let idx = build_keyword_index(lib.clone());
+        let r = idx.retrieve_with_min_score("相同问题", 10_000, 5, 0.0);
+        assert_eq!(r.matched_indices.len(), 2);
+        assert!(
+            r.matched_indices[0] < r.matched_indices[1],
+            "同分候选应按块下标升序，实际 {:?}",
+            r.matched_indices
+        );
+        // 多次检索结果一致。
+        for _ in 0..5 {
+            let again = idx.retrieve_with_min_score("相同问题", 10_000, 5, 0.0);
+            assert_eq!(again.matched_indices, r.matched_indices);
+        }
+    }
+
+    /// GBK 编码的面试题文件必须能解析（中文 Windows 的老 txt 很多是 GBK）。
+    ///
+    /// 此前 `parse_qa_bytes` 只收 UTF-8，GBK 文件整份报「不是合法 UTF-8」。
+    #[test]
+    fn parse_qa_bytes_falls_back_to_gbk() {
+        let text = "一、编码\n\n1. GBK 问题？\nGBK 答案。\n";
+        let (bytes, _, had_errors) = encoding_rs::GBK.encode(text);
+        assert!(!had_errors, "测试样本应能无损编码为 GBK");
+        let lib = parse_qa_bytes(&bytes, "d", "gbk.txt").expect("GBK 文件应能解析");
+        assert_eq!(lib.counts().qa_pairs, 1);
+        assert_eq!(lib.find("1").unwrap().question_text, "GBK 问题？");
+    }
+
+    /// 源文档编号跳号 / 空答案要被统计出来（供界面提示格式问题）。
+    #[test]
+    fn parse_stats_report_gaps_and_empty_answers() {
+        // 编号从 1 直接跳到 3 → 1 个断点；第 3 题没有答案 → 空答案 1 条。
+        let doc = "一、X\n\n1. 问题一？\n答案一。\n\n3. 问题三？\n\n";
+        let lib = parse_qa_document(doc, "d", "s");
+        let stats = lib.parse_stats;
+        assert!(!stats.numbering_continuous, "跳号应被识别");
+        assert_eq!(stats.numbering_gaps, 1);
+        assert_eq!(stats.empty_answers, 1);
+        assert!((stats.empty_answer_ratio - 0.5).abs() < 1e-6);
+        // 摘要里同样带出统计（经 QaLibraryImport.summary 供前端消费）。
+        let summary = qa_library_summary(&lib, "x.txt");
+        assert_eq!(summary.parse_stats, stats);
+    }
+
+    /// 黄金语料解析干净：编号连续、无空答案。
+    #[test]
+    fn golden_parse_stats_are_clean() {
+        let stats = golden().parse_stats;
+        assert!(stats.numbering_continuous, "黄金语料编号应连续");
+        assert_eq!(stats.numbering_gaps, 0);
+        assert_eq!(stats.empty_answers, 0);
+    }
+
+    /// 预算装不下的高分块不能占用 top_k 名额（后面的短块要能进来）。
+    #[test]
+    fn budget_skips_do_not_consume_top_k_slots() {
+        let long_answer = "长".repeat(300);
+        let doc = format!(
+            "一、甲章\n\n1. 关键词 长块？\n{long_answer}\n\n二、乙章\n\n2. 关键词 短块？\n短答案。\n"
+        );
+        let lib = parse_qa_document(&doc, "d", "s");
+        let idx = build_keyword_index(lib.clone());
+        // 预算 80 只够短块（长块正文 300+ 字，分数更高排前面）。
+        let r = idx.retrieve_with_min_score("关键词 长块", 80, 1, 0.0);
+        assert!(
+            r.matched_indices
+                .iter()
+                .all(|&i| lib.chunks[i].question_text.contains("短块")),
+            "预算装不下的块不该占 top_k 名额：{:?}",
+            r.matched_indices
+        );
+        assert!(!r.matched_indices.is_empty(), "短块应被注入");
+    }
+
+    /// 索引缓存：文件不变时复用，文件变化后重建，文件删除返回 None。
+    #[test]
+    fn load_cached_index_rebuilds_only_when_file_changes() {
+        let dir = temp_dir("cache");
+        let source = dir.join("面试题.txt");
+        let path = dir.join("qa_index.json");
+        std::fs::write(&source, SAMPLE).expect("写源文件");
+        let lib = parse_qa_document(SAMPLE, "d", "面试题.txt");
+        save_qa_index(&lib, &path, Some(&source), 1).expect("保存");
+
+        let first = load_cached_index(&path).expect("应能加载");
+        assert_eq!(first.indexed_count(), lib.counts().qa_pairs);
+        let again = load_cached_index(&path).expect("应命中缓存");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &again),
+            "文件未变化时应复用同一个索引（不重建）"
+        );
+
+        // 重新导入（文件变大 → 指纹变化）→ 必须重建。
+        let bigger = format!("{SAMPLE}\n\n三、第三章\n\n9. 新增问题？\n新增答案。\n");
+        let lib2 = parse_qa_document(&bigger, "d", "面试题.txt");
+        save_qa_index(&lib2, &path, Some(&source), 2).expect("重存");
+        let rebuilt = load_cached_index(&path).expect("应能重新加载");
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &rebuilt),
+            "文件变化后必须重建索引"
+        );
+        assert!(rebuilt.indexed_count() > first.indexed_count());
+
+        // 文件删除 → None（调用方整段跳过 QA 注入）。
+        std::fs::remove_file(&path).expect("删库文件");
+        assert!(load_cached_index(&path).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,8 +48,11 @@ impl PcmRingBuffer {
         evicted
     }
 
-    /// 取出与 `[from_ms, to_ms]` 有重叠的帧（按序，克隆）。
-    pub fn range(&self, from_ms: i64, to_ms: i64) -> Vec<PcmFrame> {
+    /// 取出与 `[from_ms, to_ms]` 有重叠的帧**引用**（按序）。
+    ///
+    /// 与 [`range`](Self::range) 同一判据；调用方只需要读时用它避免整帧克隆
+    /// （每帧含一个 samples Vec，补录一次回放可能涉及数百帧）。
+    pub fn range_refs(&self, from_ms: i64, to_ms: i64) -> Vec<&PcmFrame> {
         if to_ms <= from_ms {
             return Vec::new();
         }
@@ -59,6 +62,15 @@ impl PcmRingBuffer {
                 let end = frame.start_ms + frame.dur_ms as i64;
                 frame.start_ms < to_ms && end > from_ms
             })
+            .collect()
+    }
+
+    /// 取出与 `[from_ms, to_ms]` 有重叠的帧（按序，克隆）。
+    ///
+    /// 保留交付时的接口形态；只读场景请优先用 [`range_refs`](Self::range_refs)。
+    pub fn range(&self, from_ms: i64, to_ms: i64) -> Vec<PcmFrame> {
+        self.range_refs(from_ms, to_ms)
+            .into_iter()
             .cloned()
             .collect()
     }
@@ -119,6 +131,29 @@ mod tests {
         assert!(ring.range(300, 400).is_empty());
         // 空区间。
         assert!(ring.range(100, 100).is_empty());
+    }
+
+    #[test]
+    fn range_refs_matches_range_without_cloning() {
+        let mut ring = PcmRingBuffer::new(1000);
+        ring.push(frame(0, 100, 0.1));
+        ring.push(frame(100, 100, 0.1));
+        ring.push(frame(200, 100, 0.1));
+        let refs = ring.range_refs(50, 250);
+        assert_eq!(refs.len(), 3);
+        // 引用直接指向环形缓冲里的帧（起止时间一致、无需复制样本）。
+        assert_eq!(
+            refs.iter().map(|f| f.start_ms).collect::<Vec<_>>(),
+            vec![0, 100, 200]
+        );
+        // 与 range 的判据一致。
+        assert_eq!(
+            refs.len(),
+            ring.range(50, 250).len(),
+            "range_refs 与 range 必须同判据"
+        );
+        assert!(ring.range_refs(100, 100).is_empty());
+        assert!(ring.range_refs(300, 400).is_empty());
     }
 
     #[test]

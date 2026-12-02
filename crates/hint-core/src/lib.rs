@@ -19,9 +19,10 @@ pub use llm::{ChatRequest, ChatResponse};
 pub use profile::{Fact, FactKind, Profile, Retrieval};
 pub use qa_index::{
     ChecklistItem, QaChunk, QaChunkType, QaCounts, QaKeywordIndex, QaLibrary, QaLibraryFile,
-    QaLibraryImport, QaLibrarySaved, QaLibrarySummary, QaRetrieval, SourceFingerprint,
-    build_keyword_index, existing_is_stale, fingerprint_of, load_qa_index, parse_qa_bytes,
-    parse_qa_document, parse_qa_file, qa_library_summary, save_qa_index,
+    QaLibraryImport, QaLibrarySaved, QaLibrarySummary, QaParseStats, QaRetrieval,
+    SourceFingerprint, build_keyword_index, existing_is_stale, fingerprint_of, load_cached_index,
+    load_qa_index, parse_qa_bytes, parse_qa_document, parse_qa_file, qa_library_summary,
+    save_qa_index,
 };
 pub use settings::{
     AnswerStyle, InterviewMode, OverlayBounds, ProviderKind, Settings, ThemeKind, TriggerMode,

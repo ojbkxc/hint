@@ -11,7 +11,7 @@
 //! 首字前失败（连接被拒、超时、5xx、429）会自动重试一次；已经输出过文本
 //! 再断开则不重试，只报「生成中断」，避免把重复内容推给用户。
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -23,8 +23,28 @@ use std::pin::pin;
 use crate::error::{CoreError, Result};
 use crate::settings::{ProviderKind, Settings};
 
-/// 流式调用的单次尝试超时（从发起请求到收到最后一个增量）。
-const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
+/// 首字超时：从发起请求到收到**第一个**非空增量。
+///
+/// 实测推理模型（deepseek-v4.1-flash 被网关路由到 spark-x2.6-low）的首字
+/// P99 ≈ 120 秒、最高 118 秒——原来「整条流 60 秒」会把正常请求判死。这里给
+/// 150 秒覆盖实测尾部并留余量；首字前失败仍会自动重试一次。
+const STREAM_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// 增量间空闲超时：已经输出过文本后，两段增量之间允许的最长静默。
+///
+/// 与首字预算分开的意义：慢模型「想很久再开口」是正常的，但开口之后长时间
+/// 不再吐字通常是连接挂死——两种失败该用不同的预算。取 45 秒（30–60 区间中值）。
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// 非流式短请求（连接测试、小输入）的总超时。
+const COMPLETE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 非流式长请求的总超时：整理档案的输入可达 24000 字（见
+/// `profile::ORGANIZE_INPUT_LIMIT`），推理模型光思考就可能超过 60 秒。
+const COMPLETE_LONG_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// 输入字符数超过该阈值就按长请求给超时（整理档案 / 大段资料）。
+const LONG_REQUEST_CHARS: usize = 8_000;
 
 /// 首字前失败后的重试间隔。
 const STREAM_RETRY_DELAY: Duration = Duration::from_millis(1_500);
@@ -242,8 +262,11 @@ fn status_advice(status: u16, settings: &Settings) -> String {
 }
 
 /// 按设置算出本次该用的代理（None = 直连）。
-fn proxy_for(settings: &Settings) -> Option<String> {
-    crate::proxy::effective_proxy_url(settings.proxy_mode, &settings.proxy_url)
+///
+/// 走异步入口：系统代理探测（`reg query`）在缓存未命中时会被放到独立线程，
+/// 不在 async 热路径上同步阻塞。
+async fn proxy_for(settings: &Settings) -> Option<String> {
+    crate::proxy::effective_proxy_url_async(settings.proxy_mode, &settings.proxy_url).await
 }
 
 /// 把代理挂到 reqwest 构建器上。
@@ -268,16 +291,35 @@ fn with_proxy(builder: reqwest::ClientBuilder, proxy: Option<&str>) -> reqwest::
     }
 }
 
-fn client(settings: &Settings) -> Result<reqwest::Client> {
-    let proxy = proxy_for(settings);
+/// 按请求规模算非流式超时：长输入（整理档案）给长预算，短请求保持原口径。
+fn complete_timeout(request: &ChatRequest) -> Duration {
+    let history_chars: usize = request
+        .history
+        .iter()
+        .map(|turn| turn.text.chars().count())
+        .sum();
+    let total = request.system.chars().count() + request.user.chars().count() + history_chars;
+    if total >= LONG_REQUEST_CHARS {
+        COMPLETE_LONG_TIMEOUT
+    } else {
+        COMPLETE_TIMEOUT
+    }
+}
+
+async fn client_with_timeout(settings: &Settings, timeout: Duration) -> Result<reqwest::Client> {
+    let proxy = proxy_for(settings).await;
     Ok(with_proxy(
-        reqwest::Client::builder().timeout(Duration::from_secs(60)),
+        reqwest::Client::builder().timeout(timeout),
         proxy.as_deref(),
     )
     .build()?)
 }
 
-/// 流式调用使用的常驻客户端：复用连接，不设整体超时（由 [`STREAM_TIMEOUT`] 控制）。
+async fn client(settings: &Settings) -> Result<reqwest::Client> {
+    client_with_timeout(settings, COMPLETE_TIMEOUT).await
+}
+
+/// 流式调用使用的常驻客户端：复用连接，不设整体超时（由首字/空闲两个预算控制）。
 ///
 /// 缓存键里带上生效代理：用户改了代理设置后必须重建，否则会继续走旧代理
 /// （表现是「改了设置还是连不上」）。
@@ -286,7 +328,7 @@ async fn stream_client(settings: &Settings) -> Result<reqwest::Client> {
 
     static CACHE: Mutex<Option<(String, reqwest::Client)>> = Mutex::const_new(None);
 
-    let proxy = proxy_for(settings);
+    let proxy = proxy_for(settings).await;
     let key = proxy.clone().unwrap_or_else(|| "direct".to_string());
     let mut guard = CACHE.lock().await;
     if let Some((cached_key, cached)) = guard.as_ref()
@@ -403,7 +445,8 @@ pub async fn complete(
     api_key: &str,
     request: ChatRequest,
 ) -> Result<ChatResponse> {
-    let client = client(settings)?;
+    // 超时按输入规模选择：整理档案（输入可达 24000 字）60 秒必死，给 300 秒。
+    let client = client_with_timeout(settings, complete_timeout(&request)).await?;
     match settings.provider {
         ProviderKind::OpenAi => openai(&client, settings, api_key, request).await,
         ProviderKind::Anthropic => anthropic(&client, settings, api_key, request).await,
@@ -420,7 +463,7 @@ pub async fn complete(
 /// 部分中转 / 自建网关不支持 `/models`（返回 404 或空列表）；空列表不算致命
 /// 错误，由前端提示用户手动填写模型名。
 pub async fn fetch_models(settings: &Settings, api_key: &str) -> Result<Vec<String>> {
-    let client = client(settings)?;
+    let client = client(settings).await?;
     match settings.provider {
         ProviderKind::OpenAi => openai_models(&client, settings, api_key).await,
         ProviderKind::Anthropic => anthropic_models(&client, settings, api_key).await,
@@ -857,9 +900,10 @@ fn retry_decision(
 /// 按当前配置发起一次流式对话。
 ///
 /// 每收到一段非空增量就调用一次 `on_delta`；回调返回后检查 `cancel`，
-/// 已置位（`true`）则立即停止并返回已生成文本。单次尝试超过 60 秒返回超时
-/// 错误（首字前失败会自动重试一次，整体最长约 2 分钟）。
-/// 首字前遇到可重试错误会自动重试一次（间隔约 1.5 秒）。
+/// 已置位（`true`）则立即停止并返回已生成文本。超时拆成两个预算：
+/// **首字**（[`STREAM_FIRST_TOKEN_TIMEOUT`]，覆盖实测 P99≈120 秒）与
+/// **增量间空闲**（[`STREAM_IDLE_TIMEOUT`]）。首字前遇到可重试错误会自动
+/// 重试一次（间隔约 1.5 秒），因此最坏总时长约为 2×首字预算。
 ///
 /// # 参数
 ///
@@ -880,13 +924,16 @@ pub async fn stream(
     let started = Instant::now();
     let client = stream_client(settings).await?;
     let emitted = AtomicUsize::new(0);
+    // 最近一次非空增量的时刻（相对 `started` 的毫秒数）；0 = 还没收到增量。
+    let last_delta_ms = AtomicU64::new(0);
     let mut attempts = 0usize;
 
     loop {
         attempts += 1;
-        let outcome = tokio::time::timeout(
-            STREAM_TIMEOUT,
-            stream_once(
+        // 首字预算从「本次尝试」起算：重试前已经耗掉的时间不能算进新一次尝试。
+        let attempt_started = Instant::now();
+        let result = {
+            let stream_fut = pin!(stream_once(
                 &client,
                 settings,
                 api_key,
@@ -895,21 +942,17 @@ pub async fn stream(
                 cancel,
                 &mut on_delta,
                 &emitted,
-            ),
-        )
-        .await;
-
-        let result = match outcome {
-            Ok(result) => result,
-            Err(_) => {
-                let message = format!("流式响应超时（{} 秒）", STREAM_TIMEOUT.as_secs());
-                if emitted.load(Ordering::Relaxed) > 0 {
-                    Err(CoreError::Stream(format!(
-                        "生成中断：{message}，已输出的内容可能不完整，请点「重新生成」。"
-                    )))
-                } else {
-                    Err(CoreError::Stream(message))
-                }
+                &last_delta_ms,
+            ));
+            let watchdog = pin!(watch_stream_timeout(
+                &emitted,
+                &last_delta_ms,
+                started,
+                attempt_started,
+            ));
+            match select(stream_fut, watchdog).await {
+                Either::Left((result, _)) => result,
+                Either::Right((message, _)) => Err(CoreError::Stream(message)),
             }
         };
 
@@ -951,6 +994,54 @@ pub async fn stream(
     }
 }
 
+/// 流式看门狗：按「首字」或「增量间空闲」两个预算判超时。
+///
+/// 首字前用 [`STREAM_FIRST_TOKEN_TIMEOUT`]（从本次尝试开始计时）；收到第一段
+/// 文本后改用 [`STREAM_IDLE_TIMEOUT`]（从最近一段增量计时）。与 `stream_once`
+/// 做 `select`：看门狗先完成即取消（drop）在途请求并返回超时错误。
+async fn watch_stream_timeout(
+    emitted: &AtomicUsize,
+    last_delta_ms: &AtomicU64,
+    started: Instant,
+    attempt_started: Instant,
+) -> String {
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let emitted_now = emitted.load(Ordering::Relaxed);
+        let budget = if emitted_now == 0 {
+            STREAM_FIRST_TOKEN_TIMEOUT
+        } else {
+            STREAM_IDLE_TIMEOUT
+        };
+        // 首字前从本次尝试起算；已有增量则从最近一次增量起算。
+        let last_activity = if emitted_now == 0 {
+            attempt_started
+        } else {
+            started + Duration::from_millis(last_delta_ms.load(Ordering::Relaxed))
+        };
+        if last_activity.elapsed() > budget {
+            return stream_timeout_message(emitted_now, budget);
+        }
+    }
+}
+
+/// 超时错误文案：区分「首字没来」与「输出到一半断了」。
+///
+/// 已输出过文本时必须提示「已输出的内容可能不完整」，否则用户会以为答案
+/// 就是半截。与旧实现的措辞保持一致，只把固定 60 秒换成实际预算。
+fn stream_timeout_message(emitted: usize, budget: Duration) -> String {
+    let reason = if emitted == 0 {
+        format!("首字超过 {} 秒仍未返回", budget.as_secs())
+    } else {
+        format!("超过 {} 秒没有新内容", budget.as_secs())
+    };
+    if emitted > 0 {
+        format!("生成中断：流式响应超时（{reason}），已输出的内容可能不完整，请点「重新生成」。")
+    } else {
+        format!("流式响应超时（{reason}）。")
+    }
+}
+
 /// 单次流式尝试，按协议分发。
 #[allow(clippy::too_many_arguments)]
 async fn stream_once(
@@ -962,23 +1053,48 @@ async fn stream_once(
     cancel: &AtomicBool,
     on_delta: &mut impl FnMut(&str),
     emitted: &AtomicUsize,
+    last_delta_ms: &AtomicU64,
 ) -> Result<(String, u64)> {
     match settings.provider {
         ProviderKind::OpenAi => {
             openai_stream(
-                client, settings, api_key, request, started, cancel, on_delta, emitted,
+                client,
+                settings,
+                api_key,
+                request,
+                started,
+                cancel,
+                on_delta,
+                emitted,
+                last_delta_ms,
             )
             .await
         }
         ProviderKind::Anthropic => {
             anthropic_stream(
-                client, settings, api_key, request, started, cancel, on_delta, emitted,
+                client,
+                settings,
+                api_key,
+                request,
+                started,
+                cancel,
+                on_delta,
+                emitted,
+                last_delta_ms,
             )
             .await
         }
         ProviderKind::Gemini => {
             gemini_stream(
-                client, settings, api_key, request, started, cancel, on_delta, emitted,
+                client,
+                settings,
+                api_key,
+                request,
+                started,
+                cancel,
+                on_delta,
+                emitted,
+                last_delta_ms,
             )
             .await
         }
@@ -1022,6 +1138,7 @@ async fn openai_stream(
     cancel: &AtomicBool,
     on_delta: &mut impl FnMut(&str),
     emitted: &AtomicUsize,
+    last_delta_ms: &AtomicU64,
 ) -> Result<(String, u64)> {
     if cancel.load(Ordering::Relaxed) {
         return Ok((String::new(), 0));
@@ -1066,6 +1183,7 @@ async fn openai_stream(
                 cancel,
                 on_delta,
                 emitted,
+                last_delta_ms,
             ))
         },
         emitted,
@@ -1085,6 +1203,7 @@ async fn anthropic_stream(
     cancel: &AtomicBool,
     on_delta: &mut impl FnMut(&str),
     emitted: &AtomicUsize,
+    last_delta_ms: &AtomicU64,
 ) -> Result<(String, u64)> {
     if cancel.load(Ordering::Relaxed) {
         return Ok((String::new(), 0));
@@ -1130,6 +1249,7 @@ async fn anthropic_stream(
                         cancel,
                         on_delta,
                         emitted,
+                        last_delta_ms,
                     ))
                 }
                 Some("message_stop") => Ok(SseStep::Done),
@@ -1157,6 +1277,7 @@ async fn gemini_stream(
     cancel: &AtomicBool,
     on_delta: &mut impl FnMut(&str),
     emitted: &AtomicUsize,
+    last_delta_ms: &AtomicU64,
 ) -> Result<(String, u64)> {
     if cancel.load(Ordering::Relaxed) {
         return Ok((String::new(), 0));
@@ -1203,6 +1324,7 @@ async fn gemini_stream(
                 cancel,
                 on_delta,
                 emitted,
+                last_delta_ms,
             ) {
                 SseStep::Continue => {}
                 step => return Ok(step),
@@ -1378,14 +1500,18 @@ fn emit_delta(
     cancel: &AtomicBool,
     on_delta: &mut impl FnMut(&str),
     emitted: &AtomicUsize,
+    last_delta_ms: &AtomicU64,
 ) -> SseStep {
     if chunk.is_empty() {
         return SseStep::Continue;
     }
+    let elapsed_ms = (started.elapsed().as_millis() as u64).max(1);
     if *ttft_ms == 0 {
         // 至少记 1ms：0 保留给「未收到任何增量」。
-        *ttft_ms = (started.elapsed().as_millis() as u64).max(1);
+        *ttft_ms = elapsed_ms;
     }
+    // 看门狗用「最近一次增量时刻」判空闲超时，每个非空增量都要刷新。
+    last_delta_ms.store(elapsed_ms, Ordering::Relaxed);
     text.push_str(chunk);
     emitted.fetch_add(chunk.chars().count(), Ordering::Relaxed);
     on_delta(chunk);
@@ -1958,22 +2084,34 @@ mod tests {
         assert!(line.len() < MAX_SSE_LINE_BYTES, "测试样本本身不该超限");
     }
 
-    /// 单次流式尝试的超时必须是「分钟」量级。
+    /// 流式的两个超时预算必须落在合理区间。
     ///
-    /// 60 秒是实测值：慢模型首字可能要 30 秒以上。改成 5 秒会让所有慢响应
-    /// 全部超时——而 `STREAM_RETRY_DELAY` 只有 1.5 秒，重试一次也救不回来。
+    /// 首字：实测推理模型 P99 ≈ 120 秒——低于 120 秒会把正常慢响应判死。
+    /// 空闲：30–60 秒——太长用户干等，太短会把慢模型的正常停顿判成断线。
     #[test]
-    fn stream_timeout_is_minutes_not_seconds() {
+    fn stream_timeouts_cover_measured_ttft_and_are_bounded() {
         const {
             assert!(
-                STREAM_TIMEOUT.as_secs() >= 20,
-                "STREAM_TIMEOUT 太短：慢模型首字常超过 20 秒"
+                STREAM_FIRST_TOKEN_TIMEOUT.as_secs() >= 120,
+                "首字超时低于实测 P99（120 秒），慢模型会被误判超时"
             )
         };
         const {
             assert!(
-                STREAM_TIMEOUT.as_secs() <= 300,
-                "STREAM_TIMEOUT 过长：用户要等 5 分钟才知道失败"
+                STREAM_FIRST_TOKEN_TIMEOUT.as_secs() <= 300,
+                "首字超时过长：用户要等太久才知道失败"
+            )
+        };
+        const {
+            assert!(
+                STREAM_IDLE_TIMEOUT.as_secs() >= 30,
+                "空闲超时过短：慢模型的正常停顿会被判成断线"
+            )
+        };
+        const {
+            assert!(
+                STREAM_IDLE_TIMEOUT.as_secs() <= 60,
+                "空闲超时过长：连接挂死后用户要干等一分钟以上"
             )
         };
         // 重试间隔要短到用户不觉得卡住，又不能立刻重试导致连续撞限流
@@ -1981,6 +2119,60 @@ mod tests {
             assert!(
                 STREAM_RETRY_DELAY.as_millis() >= 500 && STREAM_RETRY_DELAY.as_secs() <= 5,
                 "STREAM_RETRY_DELAY 不在合理区间（0.5–5 秒）"
+            )
+        };
+    }
+
+    /// 超时文案要区分「首字没来」和「输出到一半断了」，并带上实际预算秒数。
+    #[test]
+    fn stream_timeout_message_distinguishes_first_token_and_idle() {
+        let first = stream_timeout_message(0, STREAM_FIRST_TOKEN_TIMEOUT);
+        assert!(first.contains("首字"), "首字超时要说明是首字：{first}");
+        assert!(
+            first.contains(&STREAM_FIRST_TOKEN_TIMEOUT.as_secs().to_string()),
+            "要带上实际预算秒数：{first}"
+        );
+        assert!(
+            !first.contains("生成中断"),
+            "还没输出任何内容，不该说「生成中断」：{first}"
+        );
+
+        let idle = stream_timeout_message(12, STREAM_IDLE_TIMEOUT);
+        assert!(idle.contains("生成中断"), "已输出过文本要提示中断：{idle}");
+        assert!(idle.contains("重新生成"), "要给出补救动作：{idle}");
+        assert!(
+            idle.contains(&STREAM_IDLE_TIMEOUT.as_secs().to_string()),
+            "要带上空闲预算秒数：{idle}"
+        );
+    }
+
+    /// 非流式超时按输入规模选择：整理档案（24000 字）必须拿到长预算。
+    #[test]
+    fn complete_timeout_scales_with_request_size() {
+        let short = ChatRequest {
+            system: "s".into(),
+            user: "u".into(),
+            ..ChatRequest::default()
+        };
+        assert_eq!(complete_timeout(&short), COMPLETE_TIMEOUT);
+
+        // 模拟整理档案：system + user 合计超过 24000 字。
+        let long = ChatRequest {
+            system: "系统提示".into(),
+            user: "资料".repeat(12_000),
+            ..ChatRequest::default()
+        };
+        assert_eq!(complete_timeout(&long), COMPLETE_LONG_TIMEOUT);
+        const {
+            assert!(
+                COMPLETE_LONG_TIMEOUT.as_secs() >= 180,
+                "整理档案的输入可达 24000 字，60 秒量级的总超时必然误杀"
+            )
+        };
+        const {
+            assert!(
+                COMPLETE_LONG_TIMEOUT.as_secs() <= 600,
+                "长超时不该超过 10 分钟"
             )
         };
     }

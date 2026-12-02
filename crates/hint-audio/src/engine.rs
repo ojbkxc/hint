@@ -15,13 +15,21 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 等待通道初始化结果的上限。
 ///
 /// 蓝牙/虚拟声卡在系统刚唤醒时打开可能需要 10 秒以上；10 秒会把「稍后
 /// 成功」误报成通道失败。15 秒与「模型加载 10–30 秒」的启动预期匹配。
+///
+/// **两个通道共享同一个截止时间**：串行各等 15 秒会让最坏启动耗时变成 30 秒；
+/// 并行初始化本应同时完成，共享截止时间才对得上「15 秒内都该有结果」的口径。
 const INIT_WAIT: Duration = Duration::from_secs(15);
+
+/// 共享截止时间下还剩多久；已过期返回 0（`recv_timeout` 会立即返回 Timeout）。
+fn remaining_until(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
 
 type InitResult = std::result::Result<(), String>;
 
@@ -97,8 +105,10 @@ pub(crate) fn start(
         },
     ];
 
-    let mic_result = mic_init_rx.recv_timeout(INIT_WAIT);
-    let sys_result = sys_init_rx.recv_timeout(INIT_WAIT);
+    // 两个通道并行初始化，共享同一个截止时间：最坏等待是 15 秒而不是 15+15。
+    let deadline = Instant::now() + INIT_WAIT;
+    let mic_result = mic_init_rx.recv_timeout(remaining_until(deadline));
+    let sys_result = sys_init_rx.recv_timeout(remaining_until(deadline));
     let mic_ok = matches!(&mic_result, Ok(Ok(())));
     let sys_ok = matches!(&sys_result, Ok(Ok(())));
 
@@ -199,4 +209,19 @@ fn start_phone(runtime: Arc<Runtime>) -> Result<AudioHandle> {
     }
 
     Ok(AudioHandle::new(runtime, workers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 共享截止时间：剩余等待永不超过总预算；截止后立即返回 0（recv_timeout
+    /// 收到 0 会立刻返回 Timeout，不会把两段等待串成 30 秒）。
+    #[test]
+    fn shared_deadline_never_exceeds_budget_and_expires_to_zero() {
+        let deadline = Instant::now() + INIT_WAIT;
+        assert!(remaining_until(deadline) <= INIT_WAIT);
+        // 传入「此刻」当截止时间：函数内再取 now 必然已过期 → 0。
+        assert_eq!(remaining_until(Instant::now()), Duration::ZERO);
+    }
 }

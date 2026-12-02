@@ -24,6 +24,13 @@ pub const RESUME_CHAR_LIMIT: usize = 25_000;
 /// 缺料。分开定义是为了将来能独立调整，当前保持一致。
 pub const PROJECTS_CHAR_LIMIT: usize = 25_000;
 
+/// 状态②（profile 空 + QA 启用）兜底注入的简历摘要上限。
+///
+/// 状态②为了绕开 ~25000 字全量注入只发 QA 检索段，但**完全丢掉简历**会让
+/// 模型不知道候选人是谁、几年经验、什么岗位——答案变成通用模板。这里截取
+/// 简历开头一小段作为「基本信息」注入：既保住身份信息，又只花几百字预算。
+const QA_ONLY_RESUME_BASICS_CHARS: usize = 600;
+
 /// 截断后追加的提示，让模型知道资料不完整。
 const TRUNCATED_SUFFIX: &str = "\n（内容过长已截断）";
 
@@ -41,13 +48,129 @@ fn limit_chars(text: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// 为字符串枚举生成**宽容**的 `Deserialize`：未知值（或类型不对的值）落回
+/// `$default` 并记一条 WARN，而不是让整份配置解析失败。
+///
+/// ## 为什么不用 `#[serde(other)]`
+///
+/// `other` 只支持内部/相邻标记的枚举；这些枚举是「字符串 ↔ 单元变体」的外部
+/// 标记形态，未知字符串会直接报错。后果很重：用户手改配置时写错一个 `theme`
+/// 值，整份 settings.json 会被判「损坏」→ 备份后回退默认值，**简历、项目资料
+/// 全部从界面上消失**。宽容解析把损失限制在坏掉的那一个字段上。
+macro_rules! lenient_enum_deserialize {
+    ($ty:ty, $default:expr, { $($lit:literal => $variant:ident),* $(,)? }) => {
+        impl<'de> ::serde::Deserialize<'de> for $ty {
+            fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+            where
+                D: ::serde::Deserializer<'de>,
+            {
+                struct LenientVisitor;
+
+                impl<'de> ::serde::de::Visitor<'de> for LenientVisitor {
+                    type Value = $ty;
+
+                    fn expecting(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                        write!(f, "字符串（{}）", stringify!($ty))
+                    }
+
+                    fn visit_str<E>(self, value: &str) -> ::std::result::Result<$ty, E>
+                    where
+                        E: ::serde::de::Error,
+                    {
+                        Ok(match value.trim().to_ascii_lowercase().as_str() {
+                            $($lit => <$ty>::$variant,)*
+                            other => {
+                                ::tracing::warn!(
+                                    value = other,
+                                    target_type = stringify!($ty),
+                                    "配置里有未知的枚举值，按默认值处理"
+                                );
+                                $default
+                            }
+                        })
+                    }
+
+                    fn visit_string<E>(self, value: String) -> ::std::result::Result<$ty, E>
+                    where
+                        E: ::serde::de::Error,
+                    {
+                        self.visit_str(&value)
+                    }
+
+                    fn visit_unit<E>(self) -> ::std::result::Result<$ty, E>
+                    where
+                        E: ::serde::de::Error,
+                    {
+                        Ok($default)
+                    }
+
+                    fn visit_bool<E>(self, _: bool) -> ::std::result::Result<$ty, E>
+                    where
+                        E: ::serde::de::Error,
+                    {
+                        Ok($default)
+                    }
+
+                    fn visit_i64<E>(self, _: i64) -> ::std::result::Result<$ty, E>
+                    where
+                        E: ::serde::de::Error,
+                    {
+                        Ok($default)
+                    }
+
+                    fn visit_u64<E>(self, _: u64) -> ::std::result::Result<$ty, E>
+                    where
+                        E: ::serde::de::Error,
+                    {
+                        Ok($default)
+                    }
+
+                    fn visit_f64<E>(self, _: f64) -> ::std::result::Result<$ty, E>
+                    where
+                        E: ::serde::de::Error,
+                    {
+                        Ok($default)
+                    }
+
+                    fn visit_seq<A>(self, mut seq: A) -> ::std::result::Result<$ty, A::Error>
+                    where
+                        A: ::serde::de::SeqAccess<'de>,
+                    {
+                        while seq.next_element::<::serde::de::IgnoredAny>()?.is_some() {}
+                        Ok($default)
+                    }
+
+                    fn visit_map<A>(self, mut map: A) -> ::std::result::Result<$ty, A::Error>
+                    where
+                        A: ::serde::de::MapAccess<'de>,
+                    {
+                        while map.next_key::<::serde::de::IgnoredAny>()?.is_some() {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                        Ok($default)
+                    }
+                }
+
+                deserializer.deserialize_any(LenientVisitor)
+            }
+        }
+    };
+}
+pub(crate) use lenient_enum_deserialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
     OpenAi,
     Anthropic,
     Gemini,
 }
+
+lenient_enum_deserialize!(ProviderKind, ProviderKind::OpenAi, {
+    "openai" => OpenAi,
+    "anthropic" => Anthropic,
+    "gemini" => Gemini,
+});
 
 impl ProviderKind {
     /// 用作 keyring 的账号名，与前端传值保持一致。
@@ -60,31 +183,46 @@ impl ProviderKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AnswerStyle {
     Concise,
     Outline,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+lenient_enum_deserialize!(AnswerStyle, AnswerStyle::Concise, {
+    "concise" => Concise,
+    "outline" => Outline,
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TriggerMode {
     Auto,
     Manual,
 }
 
+lenient_enum_deserialize!(TriggerMode, TriggerMode::Auto, {
+    "auto" => Auto,
+    "manual" => Manual,
+});
+
 /// 界面主题：配置页与浮层共用一份设置。
 ///
 /// 浅色 = 白底黑字（默认，与升级前的观感一致），深色 = 黑底白字。
 /// 默认浅色是产品口径，不跟随系统：同一份配置在任何机器上渲染结果一致。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeKind {
     #[default]
     Light,
     Dark,
 }
+
+lenient_enum_deserialize!(ThemeKind, ThemeKind::Light, {
+    "light" => Light,
+    "dark" => Dark,
+});
 
 impl ThemeKind {
     /// 与前端 `Settings.theme` 的字面量保持一致。
@@ -106,13 +244,18 @@ impl ThemeKind {
 ///
 /// `serde` 采用小写字面量（`video` / `phone`），与前端一致；老配置没有这个
 /// 字段，靠 `#[serde(default)]` 补成 `Video`（默认），不影响既有用户。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InterviewMode {
     #[default]
     Video,
     Phone,
 }
+
+lenient_enum_deserialize!(InterviewMode, InterviewMode::Video, {
+    "video" => Video,
+    "phone" => Phone,
+});
 
 impl InterviewMode {
     /// 与前端 `Settings.interviewMode` 的字面量保持一致。
@@ -449,7 +592,8 @@ impl Settings {
     }
     /// 与 [`load`](Self::load) 相同，但**额外告诉你配置文件是否损坏过**。
     ///
-    /// 为什么需要这个：`load` 在 `AppState::new` 里被调用，那时**日志还没初始化**    /// （`logging::init` 在 `.setup()` 里），所以「配置文件损坏」这件事在日志里
+    /// 为什么需要这个：`load` 在 `AppState::new` 里被调用，那时**日志还没初始化**
+    /// （`logging::init` 在 `.setup()` 里），所以「配置文件损坏」这件事在日志里
     /// 完全看不到；而损坏的代价是用户的简历、项目资料、接口配置全部回到默认值。
     /// 用户只会发现「我填的东西没了」，不知道是被备份了、也不知道 `.bad` 在哪。
     ///
@@ -486,7 +630,22 @@ impl Settings {
     pub fn load_reporting(path: &Path) -> (Self, bool) {
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
-            Err(_) => return (Self::default(), false),
+            // 首次启动：没有配置文件是正常状态，静默回默认值。
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), false);
+            }
+            // 读失败但不是「不存在」（权限、被占用、IO 错误）：不能当作「文件损坏」
+            // 去备份改名，更不能静默——否则用户下次保存时，默认值会覆盖磁盘上
+            // 可能完好的配置（简历、项目资料全丢）。记 WARN 留证，本次按默认值运行。
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "读取配置文件失败（非「文件不存在」），本次按默认值运行；\
+                     请检查文件权限或是否被其它进程占用"
+                );
+                return (Self::default(), false);
+            }
         };
         match serde_json::from_str::<Self>(&raw) {
             Ok(settings) => (settings.migrate(), false),
@@ -554,7 +713,11 @@ impl Settings {
         let mut last_error = None;
         for _ in 0..3 {
             match std::fs::rename(&temp, path) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    // 配置已变：系统代理探测结果随之失效，下次出网重新读注册表。
+                    crate::proxy::invalidate_system_proxy_cache();
+                    return Ok(());
+                }
                 Err(error) => {
                     last_error = Some(error);
                     std::thread::sleep(std::time::Duration::from_millis(30));
@@ -566,7 +729,10 @@ impl Settings {
         // 无论成败都不留临时文件：失败时旧配置完好，成功时已复制过去。
         let _ = std::fs::remove_file(&temp);
         match copied {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                crate::proxy::invalidate_system_proxy_cache();
+                Ok(())
+            }
             Err(copy_error) => {
                 tracing::warn!(%copy_error, "复制覆盖配置失败");
                 // 以最后一条 rename 错误为准：占用/权限才是根因，复制只是兜底。
@@ -644,6 +810,21 @@ impl Settings {
         prompt
     }
 
+    /// 状态②的简历兜底段：简历开头一小段作为「基本信息」注入。
+    ///
+    /// 简历为空时返回空串（不注入空标题）。超过 [`QA_ONLY_RESUME_BASICS_CHARS`]
+    /// 时按同一口径截断并标注「已截断」，让模型知道资料不完整。
+    fn resume_basics_section(&self) -> String {
+        let trimmed = self.resume.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n候选人基本信息：\n{}\n",
+            limit_chars(trimmed, QA_ONLY_RESUME_BASICS_CHARS)
+        )
+    }
+
     /// 按**当前问题**组装 system prompt。**三态注入**：
     ///
     /// 1. **profile 非空** → header + QA 常驻段 + 相关经历（profile 检索）+
@@ -683,9 +864,11 @@ impl Settings {
                 prompt.push_str(&profile.retrieve(question).to_prompt());
                 prompt
             }
-            // ② profile 空 + QA 库启用：header + QA 检索（常驻 + 动态），绕开全量注入。
+            // ② profile 空 + QA 库启用：header + 简历摘要（基本信息兜底）+
+            // QA 检索（常驻 + 动态），绕开全量注入。
             (None, Some(qa)) => {
                 let mut prompt = self.prompt_header(self.style_clause());
+                prompt.push_str(&self.resume_basics_section());
                 prompt.push_str(
                     &qa.retrieve_with_min_score(
                         question,
@@ -705,10 +888,11 @@ impl Settings {
     /// 加载 QA 库并构建关键词索引；未启用 / 路径为空 / 文件缺失或损坏时返回
     /// `None`（调用方整段跳过 QA 注入，行为零变化）。
     ///
-    /// 库文件只有几十 KB，加载 + 建索引是毫秒级，远小于模型调用本身，因此
-    /// **按问题现读、不做缓存**——避免「配置与缓存不同步」这类更难查的不一致。
-    /// 文件损坏只记 debug 级日志，避免每个问题都刷错误。
-    fn qa_index_for_prompt(&self) -> Option<crate::qa_index::QaKeywordIndex> {
+    /// 索引按 `(路径, mtime, size)` 缓存（见 [`crate::qa_index::load_cached_index`]）：
+    /// 此前每个问题都要同步读一遍 `qa_index.json` 并重建倒排索引，大库会把
+    /// 每次提问的启动开销拉高。源文件被重新导入（mtime/size 变化）或配置换了
+    /// 路径时自动重建，不会出现「配置与缓存不同步」。
+    fn qa_index_for_prompt(&self) -> Option<std::sync::Arc<crate::qa_index::QaKeywordIndex>> {
         if !self.qa_library_enabled {
             return None;
         }
@@ -716,20 +900,14 @@ impl Settings {
         if path.is_empty() {
             return None;
         }
-        match crate::qa_index::load_qa_index(std::path::Path::new(path)) {
-            Ok(file) if !file.library.is_empty() => {
-                Some(crate::qa_index::build_keyword_index(file.library))
-            }
-            Ok(_) => None,
-            Err(error) => {
-                tracing::debug!(
-                    %error,
-                    path,
-                    "QA 库文件缺失或损坏，跳过 QA 段注入（行为与未启用一致）"
-                );
-                None
-            }
+        let index = crate::qa_index::load_cached_index(std::path::Path::new(path));
+        if index.is_none() {
+            tracing::debug!(
+                path,
+                "QA 库文件缺失、损坏或为空，跳过 QA 段注入（行为与未启用一致）"
+            );
         }
+        index
     }
 }
 
@@ -1202,6 +1380,87 @@ mod tests {
         assert_eq!(loaded.provider, Settings::default().provider);
     }
 
+    /// 未知枚举值不能让整份配置失败：坏一个字段只回退那个字段的默认值，
+    /// 简历等其它字段必须原样保留。
+    #[test]
+    fn unknown_enum_values_fall_back_without_losing_other_fields() {
+        let parsed: Settings = serde_json::from_value(serde_json::json!({
+            "provider": "bogus-provider",
+            "baseUrl": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+            "answerStyle": "poem",
+            "triggerMode": 42,
+            "interviewMode": "telepathy",
+            "theme": "neon",
+            "proxyMode": "quantum",
+            "resume": "我的完整简历",
+            "projects": "我的项目资料"
+        }))
+        .expect("未知枚举值不应让整份配置解析失败");
+        assert_eq!(parsed.provider, ProviderKind::OpenAi);
+        assert_eq!(parsed.answer_style, AnswerStyle::Concise);
+        assert_eq!(parsed.trigger_mode, TriggerMode::Auto);
+        assert_eq!(parsed.interview_mode, InterviewMode::Video);
+        assert_eq!(parsed.theme, ThemeKind::Light);
+        assert_eq!(parsed.proxy_mode, crate::proxy::ProxyMode::System);
+        assert_eq!(parsed.resume, "我的完整简历", "简历不能因枚举坏值丢失");
+        assert_eq!(parsed.projects, "我的项目资料");
+    }
+
+    /// 合法的枚举值仍然精确解析（宽容解析不能把有效值也落默认）。
+    #[test]
+    fn known_enum_values_still_parse_exactly() {
+        let parsed: Settings = serde_json::from_value(serde_json::json!({
+            "provider": "anthropic",
+            "baseUrl": "https://api.anthropic.com",
+            "model": "claude-x",
+            "answerStyle": "outline",
+            "triggerMode": "manual",
+            "interviewMode": "phone",
+            "theme": "dark",
+            "proxyMode": "direct"
+        }))
+        .expect("合法值应解析");
+        assert_eq!(parsed.provider, ProviderKind::Anthropic);
+        assert_eq!(parsed.answer_style, AnswerStyle::Outline);
+        assert_eq!(parsed.trigger_mode, TriggerMode::Manual);
+        assert_eq!(parsed.interview_mode, InterviewMode::Phone);
+        assert_eq!(parsed.theme, ThemeKind::Dark);
+        assert_eq!(parsed.proxy_mode, crate::proxy::ProxyMode::Direct);
+    }
+
+    /// 读配置文件失败但不是「文件不存在」时：不当作损坏（不备份改名），
+    /// 也不静默——记 WARN 后回默认值。避免把磁盘上可能完好的配置覆盖掉。
+    #[test]
+    fn load_reporting_distinguishes_not_found_from_other_io_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "hint-settings-io-test-{}-{}",
+            std::process::id(),
+            "io"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("settings.json");
+
+        // ① 文件不存在：静默回默认，不算损坏。
+        let (settings, corrupted) = Settings::load_reporting(&path);
+        assert!(!corrupted);
+        assert_eq!(settings.provider, Settings::default().provider);
+
+        // ② 路径存在但是个目录（读取必然失败，且不是 NotFound）：
+        //    不能当成损坏去 rename，也不产生 .bad 备份。
+        std::fs::create_dir_all(&path).expect("把配置路径建成目录");
+        let (settings, corrupted) = Settings::load_reporting(&path);
+        assert!(!corrupted, "非 NotFound 的读失败不该判「配置损坏」");
+        assert_eq!(settings.provider, Settings::default().provider);
+        assert!(
+            !dir.join("settings.json.bad").exists(),
+            "非 NotFound 的读失败不该生成 .bad 备份"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn save_and_load_roundtrip() {
         let dir = std::env::temp_dir().join(format!("hint-settings-test-{}", std::process::id()));
@@ -1503,10 +1762,22 @@ mod tests {
             prompt.contains("参考问答"),
             "状态②应注入 QA 命中段（接口测试问题有命中）：{prompt}"
         );
+        // 兜底：简历开头一小段作为「基本信息」注入，不再整份丢弃。
         assert!(
-            !prompt.contains("简历原文") && !prompt.contains("项目原文"),
-            "状态②绕开全量注入：不该再出现简历/项目原文"
+            prompt.contains("候选人基本信息"),
+            "状态②应注入简历摘要（至少保住基本信息）：{prompt}"
         );
+        assert!(
+            prompt.matches("简历原文").count() <= QA_ONLY_RESUME_BASICS_CHARS / 4 + 1,
+            "简历只该注入开头摘要（≤{} 字），实际出现 {} 次",
+            QA_ONLY_RESUME_BASICS_CHARS,
+            prompt.matches("简历原文").count()
+        );
+        assert!(
+            prompt.contains("（内容过长已截断）"),
+            "超长简历摘要应标注截断"
+        );
+        assert!(!prompt.contains("项目原文"), "状态②不注入项目原文");
         let full_len = full.chars().count();
         let qa_len = prompt.chars().count();
         assert!(
@@ -1644,6 +1915,28 @@ mod tests {
             prompt.contains("面试常备要点"),
             "空档案 + QA 启用应走 QA 检索路径，而非全量注入：{prompt}"
         );
-        assert!(!prompt.contains("我的简历"));
+        // 简历摘要兜底：至少保住「我是谁」这类基本信息。
+        assert!(
+            prompt.contains("候选人基本信息") && prompt.contains("我的简历"),
+            "状态②应注入简历摘要：{prompt}"
+        );
+    }
+
+    /// 状态②兜底：简历为空时不注入空的「基本信息」标题。
+    #[test]
+    fn qa_only_path_skips_empty_resume_section() {
+        let path = write_qa_index_file(&golden_qa_library());
+        let settings = Settings {
+            resume: String::new(),
+            qa_library_enabled: true,
+            qa_library_path: path.to_string_lossy().to_string(),
+            ..Settings::default()
+        };
+        let prompt = settings.system_prompt_for("接口测试的流程");
+        assert!(
+            !prompt.contains("候选人基本信息"),
+            "简历为空时不该出现空标题：{prompt}"
+        );
+        assert!(prompt.contains("面试常备要点"));
     }
 }
