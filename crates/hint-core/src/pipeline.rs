@@ -1046,7 +1046,7 @@ mod tests {
     fn system_prompt_contains_role_and_style() {
         let prompt = build_system_prompt(&Settings::default(), "聊聊你的项目");
         assert!(prompt.contains("实时面试提词器"));
-        assert!(prompt.contains("先给结论"));
+        assert!(prompt.contains("分点口语"));
         assert!(prompt.contains("实时场景补充"));
     }
 
@@ -1077,6 +1077,26 @@ mod tests {
         assert!(prompt.contains("不要任何解释性前缀或后缀"));
     }
 
+    /// 默认风格是「分点口语」，且提示词明确要求去掉 AI 腔。
+    #[test]
+    fn system_prompt_defaults_to_pointed_and_strips_ai_tone() {
+        assert_eq!(Settings::default().answer_style, AnswerStyle::Pointed);
+        let prompt = build_system_prompt(&Settings::default(), "聊聊你的项目");
+        // 分点口语风格措辞
+        assert!(prompt.contains("分点口语"), "默认应注入分点口语风格");
+        // 去 AI 味：禁机械连接词、模板开场、空泛概括、长短句
+        assert!(
+            prompt.contains("首先/其次/再次/然后/最后"),
+            "应禁机械罗列词"
+        );
+        assert!(
+            prompt.contains("总的来说") && prompt.contains("综上所述"),
+            "应禁模板开场"
+        );
+        assert!(prompt.contains("提升效率"), "应提醒少用空泛概括");
+        assert!(prompt.contains("长短句穿插"), "应要求长短句混合");
+    }
+
     #[test]
     fn system_prompt_handles_multiple_questions_in_order() {
         let prompt = build_system_prompt(&Settings::default(), "聊聊你的项目");
@@ -1101,7 +1121,18 @@ mod tests {
 
     #[test]
     fn system_prompt_style_lengths_differ() {
-        let concise = build_system_prompt(&Settings::default(), "聊聊你的项目");
+        // 默认是分点口语：带分条说明，不含旧的口语短答字数口径。
+        let pointed = build_system_prompt(&Settings::default(), "聊聊你的项目");
+        assert!(pointed.contains("分点口语"));
+        assert!(!pointed.contains("默认 150 字以内"));
+
+        let concise = build_system_prompt(
+            &Settings {
+                answer_style: AnswerStyle::Concise,
+                ..Settings::default()
+            },
+            "聊聊你的项目",
+        );
         assert!(concise.contains("默认 150 字以内"));
         assert!(concise.contains("250 字"));
 
