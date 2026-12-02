@@ -118,6 +118,38 @@ jobs:
       - name: 语音平台无关部分测试
         run: cargo test --locked -p hint-stt --no-default-features
 
+      # 与「构建 Windows 安装包」作业里同名步骤一致：rust-cache 会把 target/
+      # 整个缓存过来，若上一次构建被中断，target/sherpa-onnx-prebuilt 下会残留
+      # 不完整的静态库目录。cargo check 只检查不链接、能蒙混过关；到了壳层单测
+      # 真正链接 sherpa-onnx-c-api 时就报 "could not find native static library"
+      # 而失败（cargo test 归为 exit 1、不带测试名，极难定位）。所以在本作业
+      # 首次需要 sherpa 的地方之前，先清掉这个可能被污染的缓存，强制 build.rs
+      # 重新下载完整静态库（其余 crate 缓存不动）。
+      - name: 清理 sherpa 预编译库缓存
+        shell: pwsh
+        run: |
+          $removed = @()
+          if (Test-Path target/sherpa-onnx-prebuilt) {
+            Remove-Item -Recurse -Force target/sherpa-onnx-prebuilt
+            $removed += 'target/sherpa-onnx-prebuilt'
+          }
+          Get-ChildItem target -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            foreach ($sub in @('build', '.fingerprint')) {
+              $dir = Join-Path $_.FullName $sub
+              if (Test-Path $dir) {
+                Get-ChildItem $dir -Directory -Filter 'sherpa-onnx-sys-*' -ErrorAction SilentlyContinue | ForEach-Object {
+                  Remove-Item -Recurse -Force $_.FullName
+                  $removed += $_.FullName
+                }
+              }
+            }
+          }
+          if ($removed.Count -gt 0) {
+            Write-Host ("已清理: " + ($removed -join ', '))
+          } else {
+            Write-Host "没有需要清理的 sherpa 缓存"
+          }
+
       - name: 语音推理引擎编译（sherpa-onnx 预编译库，需联网）
         # build.rs 要联网下载预编译静态库。单独设上限：网络卡住时让它尽快失败
         # 重跑，而不是把整个作业挂到总超时、让排队中的其它运行一直等着。
@@ -137,7 +169,19 @@ jobs:
       # CI 是 MSVC 工具链，能链接 sherpa-onnx 静态库，所以这里真的执行
       # `hint` 包的 lib 测试（本地 GNU 工具链链接不了，见 CONTRIBUTING）。
       - name: 壳层单元测试
-        run: cargo test --locked -p hint --lib
+        shell: pwsh
+        run: |
+          # 失败时把完整输出写进 step summary：无 token 读不到 job 日志，
+          # summary 走 check-run annotation 可公开读取，能拿到真实测试名/断言。
+          cargo test --locked -p hint --lib 2>&1 | Tee-Object -FilePath test-out.txt
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            "### 壳层单元测试失败（cargo test -p hint --lib，exit $code）" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "```" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Get-Content test-out.txt -Tail 120 | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "```" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          exit $code
 
       # 两个审计工具改成下载上游自己发布的 Windows 预编译二进制。
       # 原来 `cargo install cargo-deny --locked` 每次现场编译，实测这一步 3.4 分钟，
