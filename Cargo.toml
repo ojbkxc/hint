@@ -12,7 +12,7 @@ members = [
 # 继承这里的版本；tauri.conf.json 不写 version，Tauri 自动回落到 Cargo 包版本。
 # 改版统一走 scripts/bump-version.mjs，一致性由 scripts/check-version.mjs 自检。
 [workspace.package]
-version = "1.1.123"
+version = "1.1.124"
 
 [profile.release]
 codegen-units = 1
