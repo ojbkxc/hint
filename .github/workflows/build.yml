@@ -3,13 +3,39 @@ name: build
 on:
   push:
     branches: [main]
+    # 纯文档改动不跑全量（windows-latest 全量约 15 分钟）。
+    # 注意：若仓库开了「required status checks」，只改文档的 PR 会显示检查未运行，
+    # 需要在分支保护里放行（或临时改回不带 paths-ignore）。
+    paths-ignore:
+      - "README.md"
+      - "CHANGELOG.md"
+      - "SECURITY.md"
+      - "CONTRIBUTING.md"
+      - "LICENSE"
+      - "docs/**"
   pull_request:
+    paths-ignore:
+      - "README.md"
+      - "CHANGELOG.md"
+      - "SECURITY.md"
+      - "CONTRIBUTING.md"
+      - "LICENSE"
+      - "docs/**"
   workflow_dispatch:
+  # 供 release.yml 复用：发版前先跑一遍与 CI 完全相同的检查，
+  # 避免「CI 是绿的、发版流水线自己另跑一套」两套口径（审计 P0）。
+  workflow_call:
+    inputs:
+      ref:
+        description: "要检出的 ref（发版复用时传 tag；留空则用触发事件的 ref）"
+        required: false
+        type: string
 
 # 最小权限：这个工作流只读仓库（检出代码、上传 artifact）。
 # 不写的话吃的是仓库默认的 GITHUB_TOKEN 权限，新仓库默认就能 push，
 # 一旦某一步（比如某个第三方 action）被投毒，就有写代码的余地。
-# release.yml 因为要建 Release，单独声明了 contents: write。
+# release.yml 因为要建 Release，单独声明了 contents: write；
+# 它复用本工作流时，本工作流的 contents: read 只会进一步收窄权限。
 permissions:
   contents: read
 
@@ -17,8 +43,11 @@ permissions:
 # 连续 push 时取消上一次还在跑的作业：windows-latest 正常 11~15 分钟，
 # 连推三次就会堆三个作业互相抢并发额度，界面上表现为「一直在排队 / 编译卡住」。
 # pull_request 事件按 PR 号分组，不同 PR 之间不会互相取消。
+# 带上 event_name：本工作流被 release.yml 以 workflow_call 复用时，
+# github.workflow 会变成调用方的名字（release），不加 event_name 的话组名
+# 会和 release 工作流自身的并发组撞车。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -29,21 +58,27 @@ jobs:
     # 不设的话作业要挂到 GitHub 默认的 360 分钟才会被杀，那才是真正的卡死。
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      # 第三方 action 全部钉 commit SHA（tag 是可移动的，供应链投毒时可以悄悄改）。
+      # 注释里的版本号是钉住时对应的上游 tag / 分支。
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - name: 配置 MSVC 环境
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: x64
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> target"
 
@@ -59,6 +94,9 @@ jobs:
       - name: 前端单元测试（Vitest）
         run: npm run test
 
+      # 保留 npm run build（而不是删掉）：它的 tsc 段与上一步重复，但
+      # vite build 是真实的打包校验（分包、资源引用、构建期报错），
+      # tsc --noEmit 覆盖不到。删掉会把「能类型检查但不能打包」的缺陷放过去。
       - name: 前端生产构建
         run: npm run build
 
@@ -86,11 +124,20 @@ jobs:
         timeout-minutes: 20
         run: cargo check --locked -p hint-stt
 
-      - name: Clippy（语音与壳层）
-        run: cargo clippy --locked -p hint-stt -p hint --bins -- -D warnings
+      # --all-targets：连测试目标一起编译检查。之前只查 --bins，壳层里的
+      # #[cfg(test)] 代码从未被编译过，测试写错了也发现不了。
+      # cargo clippy / cargo check 只做检查不链接，所以不需要 sherpa 静态库。
+      - name: Clippy（语音与壳层，含测试目标）
+        run: cargo clippy --locked -p hint-stt -p hint --all-targets -- -D warnings
 
-      - name: Tauri 集成编译检查
-        run: cargo check --locked -p hint --bins
+      - name: Tauri 集成编译检查（含测试目标）
+        run: cargo check --locked -p hint --all-targets
+
+      # 壳层单测：cargo check --all-targets 只验证「能编译」，不会真的跑。
+      # CI 是 MSVC 工具链，能链接 sherpa-onnx 静态库，所以这里真的执行
+      # `hint` 包的 lib 测试（本地 GNU 工具链链接不了，见 CONTRIBUTING）。
+      - name: 壳层单元测试
+        run: cargo test --locked -p hint --lib
 
       # 两个审计工具改成下载上游自己发布的 Windows 预编译二进制。
       # 原来 `cargo install cargo-deny --locked` 每次现场编译，实测这一步 3.4 分钟，
@@ -99,20 +146,23 @@ jobs:
       # 下载源仍是上游 Release（rustsec/rustsec、EmbarkStudios/cargo-deny），
       # 与 cargo install 同源同版本，不引入第三方重新构建的产物。
       - name: 安装审计工具（cargo-audit / cargo-deny）
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-audit,cargo-deny
 
       - name: 依赖安全审计（cargo-audit）
-        run: |
-          # RUSTSEC-2026-0592 (url) / 0594 (cookie)：tauri/wry 生态整体锁定的传递依赖。
-          # url 的利用面是 Url::origin() 解析恶意 blob: URL（hint 不解析不可信 URL）；
-          # cookie 的利用面是 fork 后 nonce 重复（hint 是桌面进程，不做 cookie 服务器）。
-          # 升级 tauri 大版本才能带动，跟进修踪（见 docs/review.md）。
-          cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0592 --ignore RUSTSEC-2026-0594
+        # 0 vulnerability 是硬门禁。url 2.5.9 / cookie 0.18.3 已升级（原 2.5.8 /
+        # 0.18.2 对应 RUSTSEC-2026-0592 / 0594，已随升级消失）。
+        # cargo-audit 对 unmaintained 只告警不失败；chrono（RUSTSEC-2026-0543）
+        # 的接受理由记录在 deny.toml 的 [advisories] 节。
+        run: cargo audit --file Cargo.lock
 
       - name: 许可证与依赖源检查（cargo-deny）
-        run: cargo deny --workspace check licenses bans sources
+        # --deny warnings：把 warn 级 lint（例如新冒出来的重复版本）也变成门禁。
+        # deny.toml 已把历史重复版本逐条登记进 skip，正常应 0 warning；
+        # 本地用 cargo-deny 0.22.2 实测通过。
+        run: cargo deny --workspace check licenses bans sources --deny warnings
+
   build:
     name: 构建 Windows 安装包
     runs-on: windows-latest
@@ -120,21 +170,25 @@ jobs:
     # 正常 15 分钟、冷缓存约 26 分钟（Tauri 全量链接最重）。
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - name: 配置 MSVC 环境
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: x64
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> target"
 
@@ -222,7 +276,7 @@ jobs:
           Write-Host "== --doctor 冒烟通过（版本 $version，$size bytes，7 个分节齐全）=="
 
       - name: 上传构建产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hint-windows-${{ github.sha }}
           if-no-files-found: error

@@ -1,4 +1,11 @@
-# hint 1.0.8 真机验收清单
+# hint 1.0.8 真机验收清单（已归档）
+
+> **归档说明（2026-12-02）**：本文档是 1.0.8 时期的真机验收清单，内容已与当前版本（1.1.123）脱节，仅作历史参考保留，不再作为发版依据。当前发版门禁以 CI 与 release 流水线为准：
+>
+> - `.github/workflows/build.yml`：前端检查 / 核心库与壳层测试 / `--doctor` 冒烟；
+> - `.github/workflows/release.yml`：发版前复用 build.yml 全量验证 + `scripts/check-version.mjs` 版本号一致性检查 + 发布产物 `--doctor` 冒烟 + `SHA256SUMS.txt`。
+>
+> 1.1.122 起新增电话面试模式、面试题库检索（RAG）与「检查更新」，真机验收需要按新功能另行补充用例。
 
 - 适用产物：`hint_1.0.8_x64-setup.exe`（NSIS），或免安装的 `hint.exe`。
 - 适用系统：Windows 10 / Windows 11 x64。

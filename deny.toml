@@ -1,5 +1,5 @@
 # cargo-deny 配置：许可证白名单 + 重复版本容忍 + 安全漏洞交给 cargo-audit（CI 已有）。
-# 运行：cargo deny --workspace check licenses bans sources
+# 运行：cargo deny --workspace check licenses bans sources --deny warnings
 
 [graph]
 # 与 Cargo.lock 一致；targets 只检查桌面目标。
@@ -69,11 +69,28 @@ skip = [
   { name = "indexmap", version = "1.9.3" },
   { name = "miniz_oxide", version = "0.8.9" },
   { name = "syn", version = "2.0.119" },
+  # --- 网络 / TLS ---
+  # 注：webpki-roots 0.26.11 与 1.0.12 看似重复，但 0.26.11 只是 1.0.12 的兼容壳
+  # （0.26.11 依赖 1.0.12，链路是 ureq → sherpa-onnx-sys 的构建期下载器）。
+  # cargo-deny 对「一个版本依赖另一个版本」的壳链不判重复；实测给它登记 skip
+  # 反而报 unnecessary-skip（cargo-deny 0.22.2），故这里不登记。
   # --- 平台绑定 ---
   { name = "keyboard-types", version = "0.7.0" },
   { name = "windows-sys", version = "0.59.0" },
   # --- 压缩（zip → sherpa-onnx-sys 链路）---
   { name = "bzip2", version = "0.4.4" },
+]
+
+[advisories]
+# 本仓 CI 的漏洞门禁走 cargo-audit（build.yml），不跑 cargo-deny advisories；
+# 本节只用于本地/将来跑 `cargo deny check advisories` 时保持一致口径。
+ignore = [
+  # RUSTSEC-2026-0543：chrono 0.4.45 被标记 unmaintained（停止维护），不是漏洞。
+  # 接受理由：chrono 只用于本地会话时间戳与日志时间格式化，输入完全受控；
+  # 迁移到 time 需要改动 hint-store / 壳层多处时间序列化格式，收益不足。
+  # 若 chrono 将来出现真正的安全通告（vulnerability），cargo-audit 会直接红，
+  # 不经过这里的 ignore。
+  "RUSTSEC-2026-0543",
 ]
 
 [sources]

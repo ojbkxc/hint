@@ -6,7 +6,7 @@ hint 是一个 Windows 桌面小工具：它同时监听你的麦克风和系统
 
 它只服务你本人：窗口可见、可随时关闭，不做进程伪装、不规避任何检测。关于「共享屏幕时对方看不看得到浮层」，见下方[屏幕捕获排除](#屏幕捕获排除默认关闭)一节——那里写清了它能做什么、**做不到**什么。
 
-当前版本：**1.1.121**（仅 Windows 10/11 x64）。
+当前版本：**1.1.123**（仅 Windows 10/11 x64）。
 
 ## 功能概览
 
@@ -23,6 +23,8 @@ hint 是一个 Windows 桌面小工具：它同时监听你的麦克风和系统
 - 本地 STT：sherpa-onnx 2.0.1 + SenseVoice Small INT8 + Silero VAD，模型按需下载（断点续传、sha256 校验）
 - **断线恢复**：识别报错或卡住时自动中止并回收 worker 重试；恢复后用每路 120 秒环形缓冲补录遗漏片段（转录行标「补录」），补录始终让位于实时转录
 - 问题判定、回声过滤、SQLite 会话留存、Markdown 导出与会话复盘页
+- **面试题库检索（RAG，1.1.122 起）**：可导入面试题文档（TXT / MD），本地规则解析成一问一答 / 检查清单 / 整理原则三类切块并保存为 `qa_index.json`；开启后提问时按关键词检索（问题加权、最小分阈值、同主题去重）把命中条目注入上下文，检索延迟 <1ms。纯本地字符串运算，不调模型、不引入嵌入模型；关闭或题库为空时行为与旧版完全一致
+- **电话面试模式（1.1.122 起）**：面试官声音改为从麦克风单通道采集，按说话人静默轮换自动区分「我 / 面试官」，与视频双通道模式并存（视频为默认）
 - 连续多问：问题进入 FIFO 队列逐个回答，浮层显示「当前问题」与「排队 N」，排队数量实时更新
 - 浮层不透明度可调（20%–100%，默认 88%）：整个浮层（含转录区与答案区）都跟随滑块透明，20% 时能清楚看到下方视频画面，文字始终可读
 - **浮层字号可调（80%–300%，默认 100%）**：只缩放答案（含历史答案），转录与问题行保持固定大小，屏幕小或视力疲劳时可放大；保存后浮层立即生效，不用重开。基准字号为答案 17px、历史答案 15px（转录行 13.5px、问题行 12.5px），比 1.1.x 时代整体大一号
@@ -37,7 +39,7 @@ hint 是一个 Windows 桌面小工具：它同时监听你的麦克风和系统
 
 ## 快速开始
 
-1. **安装**：运行 `hint_1.1.121_x64-setup.exe`，按向导完成安装（当前用户安装，无需管理员权限），启动 hint。
+1. **安装**：运行 `hint_1.1.123_x64-setup.exe`，按向导完成安装（当前用户安装，无需管理员权限），启动 hint。
 2. **配置模型接口**：打开主窗口的「设置」，在「模型接口」卡片选择协议（OpenAI 兼容 / Anthropic / Gemini），填写 Base URL（只填域名也行，失焦后自动补全）；模型名点「刷新模型」从接口拉取后下拉选择（也可手动输入），把 API Key 粘贴到 Key 输入框，直接点「测试连接」即可——测试会使用这个尚未保存的 Key，成功后自动保存到 Windows 凭据管理器。Key 的保存统一走底部「保存全部配置」按钮，卡片内不再单独放保存按钮。
 3. **下载语音模型**：在「语音模型」卡片点「下载模型」，等待约 241 MB（241,357,257 字节）下载并校验完成，状态变为「已就绪」。
 4. **选择音频设备**：在「设备」卡片选择麦克风与系统输出（或用「系统默认」），点「刷新设备」可重新枚举；修改设备后需要点「保存全部配置」。
@@ -310,7 +312,7 @@ Base URL 输入框失焦时自动规范化，常见写法都能直接工作：
 - **资料长度上限**：简历与项目资料各 25000 字，超出部分截断，并在提示词里标注「（内容过长已截断）」。
 - **资料导入格式**：支持 TXT / MD / DOCX / PDF 文本层；旧版 `.doc` 需另存为 `.docx` / `.txt`；扫描版 PDF 不含文本层，需要外部 OCR。
 - **单次流式超时 60 秒**：超时按「生成中断」处理，已输出内容保留。
-- **个人知识库尚未支持**：当前版本只支持「简历 + 项目资料」全文注入；下一版规划本地个人知识库（导入 `.md` / `.txt`，分块 + 关键词检索注入，不引入嵌入模型）。
+- **题库检索是关键词检索**：题库按关键词匹配注入（问题加权 / 结构词过滤 / 最小分阈值 / 同主题去重），不做语义向量检索；同义改写、跨语言提问的召回有限，未命中时回退到「简历 + 项目资料」的全量注入。题库文件保存在本机，不上传。
 
 ## 路线图
 
@@ -323,9 +325,10 @@ Base URL 输入框失焦时自动规范化，常见写法都能直接工作：
 | M4 | 问题判定、回声过滤、会话存储 | 完成 |
 | M5 | 截图区域问答（`Ctrl+Shift+S` 框选 → 多模态流式作答） | 完成 |
 | M6 | NSIS 安装包与分发 | 完成：CI 构建 + tag 触发发布（`release.yml`） |
-| 下一版 | 本地个人知识库（导入 `.md` / `.txt`，分块 + 关键词检索注入，不引入嵌入模型） | 规划 |
+| M7 | 电话面试模式 + 面试题库检索（RAG） | 完成（1.1.122） |
+| 下一版 | 题库语义检索（向量） | 预留开关，未实现 |
 
-当前版本（1.1.121）的上下文注入仅包含简历与项目资料，**不支持**个人知识库导入。
+当前版本（1.1.123）的上下文注入 = 简历 + 项目资料（可整理成档案）+ 可选的面试题库检索；题库默认关闭，在设置页「面试题库」卡片导入并开启。
 
 ## 技术栈
 
@@ -356,10 +359,10 @@ hint/
 
 完整安装包在 GitHub Actions 的 `windows-latest` 上构建：
 
-- `.github/workflows/build.yml`：推送 `main` / PR / 手动触发，跑检查与测试并上传构建产物。
-- `.github/workflows/release.yml`：推送 `v*` 标签（或手动补发）时构建并上传 GitHub Release。
+- `.github/workflows/build.yml`：推送 `main` / PR / 手动触发，跑检查与测试并上传构建产物（纯文档改动跳过；发版时由 release.yml 复用同一套检查）。
+- `.github/workflows/release.yml`：推送 `v*` 标签（或手动补发）时，先复用 `build.yml` 全量验证，再跑版本号一致性检查、构建、`--doctor` 冒烟与 `SHA256SUMS.txt` 生成，最后上传 GitHub Release。
 
-CI 使用 `x86_64-pc-windows-msvc` 工具链，产出 `hint.exe` 与 NSIS 安装包。
+CI 使用 `x86_64-pc-windows-msvc` 工具链，产出 `hint.exe`、NSIS 安装包与 SHA-256 校验和文件。
 
 ### 语音识别自检（`scripts/verify-stt.ps1`）
 
@@ -419,23 +422,22 @@ cargo fmt --all -- --check
 cargo clippy -p hint-core -p hint-store -p hint-audio --all-targets -- -D warnings
 cargo test -p hint-core -p hint-store -p hint-audio
 cargo test -p hint-stt --no-default-features
-cargo deny --workspace check licenses bans sources
+cargo deny --workspace check licenses bans sources --deny warnings
 ```
 
-CI 在 `windows-latest` 上按上表逐项把关（外加 `cargo audit`、`cargo clippy -p hint-stt -p hint --bins` 与 Tauri 集成编译），全绿才算通过。
+CI 在 `windows-latest` 上按上表逐项把关（外加 `cargo audit`、`cargo deny --deny warnings`、`cargo clippy -p hint-stt -p hint --all-targets`、Tauri 集成编译 `cargo check -p hint --all-targets` 与壳层 lib 测试 `cargo test -p hint --lib`），全绿才算通过。
 
-Rust 侧的完整检查与测试以 GitHub Actions 的 `build.yml`（windows-latest + MSVC）为准；
-`cargo test -p hint` 在本地与 CI 都因 sherpa-onnx-sys 静态库无法链接 test harness 而不可用，
-壳层业务逻辑（问题队列、去重、文档文本抽取的可测部分）已下沉到 `hint-core` 覆盖。
+Rust 侧的完整检查与测试以 GitHub Actions 的 `build.yml`（windows-latest + MSVC）为准；CI 能链接 sherpa-onnx 静态库，会真的跑 `cargo test -p hint --lib`。本地 GNU 工具链链接不了该静态库，壳层业务逻辑（问题队列、去重、文档文本抽取的可测部分）仍建议下沉到 `hint-core` 覆盖。
 
 ## 产物
 
-GitHub Actions 构建会提供 artifact；打 `v1.1.74` 标签后，release 流水线上传到 GitHub Release：
+GitHub Actions 构建会提供 artifact；打 `v1.1.123` 标签后，release 流水线上传到 GitHub Release：
 
 | 文件 | 体积（历史实测，以实际 CI 产物为准） |
 |---|---|
 | `hint.exe` | 约 27 MB（含静态链接的 sherpa-onnx + onnxruntime） |
-| `hint_1.1.74_x64-setup.exe`（NSIS） | 约 8 MB |
+| `hint_1.1.123_x64-setup.exe`（NSIS） | 约 8 MB |
+| `SHA256SUMS.txt` | 上述两个文件的 SHA-256 校验和 |
 
 安装包体积小于 exe 是因为 NSIS 使用 LZMA 压缩。语音模型不在包内，首次使用时按需下载约 241 MB，存放在 `%LOCALAPPDATA%\hint-models`，卸载重装不会丢失。
 

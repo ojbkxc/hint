@@ -2,7 +2,7 @@
 
 ## 支持版本
 
-只维护最新一次 release。当前维护线是 **1.0.x**，请始终升级到最新版本后再验证问题；更早的版本不再单独回头修，修复随下一个 release 一起发。
+只维护最新一次 release。当前维护线是 **1.1.x**（当前版本 1.1.123），请始终升级到最新版本后再验证问题；更早的版本不再单独回头修，修复随下一个 release 一起发。
 
 ## 报告漏洞
 
@@ -42,8 +42,8 @@ hint 是**本地桌面工具**，不是服务端产品，安全模型按本机�
 
 CI 上有四道依赖质量门：
 
-- `cargo audit`（RustSec 漏洞库）：已知漏洞清零；`url` / `cookie` 两条为 tauri/wry 生态锁定、本应用利用面不存在的条目带理由豁免，升级 tauri 大版本时跟进修订。
-- `cargo deny`（三个维度）：`licenses` 白名单只放行 MIT / Apache-2.0 / BSD / ISC / MPL-2.0 等宽松许可证，**拒绝 GPL / AGPL 系列**（参考项目 pluely 是 GPL-3.0，本项目只借鉴思路、不复用其代码）；`bans` 监控重复版本；`sources` 只允许 crates.io，防止依赖被替换成任意 git 或本地源。
+- `cargo audit`（RustSec 漏洞库）：已知漏洞清零（0 vulnerability）。`url` 2.5.9 / `cookie` 0.18.3 已升级，原先针对 RUSTSEC-2026-0592 / 0594 的两条豁免随之删除。`chrono` 的 unmaintained 告警（RUSTSEC-2026-0543，不是漏洞）经评估接受：它只用于本地会话时间戳与日志时间格式化、输入受控，接受理由记录在 `deny.toml` 的 `[advisories]`；若将来出现真正的安全通告，`cargo audit` 会直接失败。
+- `cargo deny`（三个维度，`--deny warnings`）：`licenses` 白名单只放行 MIT / Apache-2.0 / BSD / ISC / MPL-2.0 等宽松许可证，**拒绝 GPL / AGPL 系列**（参考项目 pluely 是 GPL-3.0，本项目只借鉴思路、不复用其代码）；`bans` 监控重复版本；`sources` 只允许 crates.io，防止依赖被替换成任意 git 或本地源。
 - `cargo clippy -D warnings` 与 `cargo fmt --check`：静态质量门。
 - 前端：`tsc --noEmit`、ESLint（0 warning）、Vitest。
 

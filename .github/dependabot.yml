@@ -1,0 +1,19 @@
+# Dependabot：只负责「有新版本可用」的提醒与升级 PR，安全漏洞门禁仍由
+# CI 的 cargo-audit / cargo-deny（.github/workflows/build.yml）把关。
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
