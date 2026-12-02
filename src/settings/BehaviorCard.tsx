@@ -36,6 +36,7 @@ export default function BehaviorCard({ form, patch }: Props) {
               patch({ answerStyle: event.target.value as AnswerStyle })
             }
           >
+            <option value="pointed">分点口语（像真人分条说）</option>
             <option value="concise">口语短答（可直接照念）</option>
             <option value="outline">要点提纲</option>
           </select>

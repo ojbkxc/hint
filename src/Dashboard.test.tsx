@@ -836,7 +836,7 @@ describe("Dashboard —— titlebar 技术值", () => {
 
     fireEvent.click(railItem("回答行为"));
     expect(container.querySelector(".settings-meta")?.textContent).toBe(
-      "口语短答 · 自动触发 · 浮层 88%",
+      "分点口语 · 自动触发 · 浮层 88%",
     );
 
     fireEvent.click(railItem("保存与日志"));

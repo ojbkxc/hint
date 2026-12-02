@@ -92,6 +92,21 @@ function sameSettingsFields(
   return fields.every((field) => a[field] === b[field]);
 }
 
+/**
+ * 答案风格的中文短标签（titlebar 用）。三态显式映射，避免新增枚举值落到
+ * else 分支显示成别的风格。
+ */
+function answerStyleLabel(style: Settings["answerStyle"]): string {
+  switch (style) {
+    case "concise":
+      return "口语短答";
+    case "outline":
+      return "要点提纲";
+    default:
+      return "分点口语";
+  }
+}
+
 const MemoModelCard = memo(ModelCard, (prev, next) =>
   prev.apiKey === next.apiKey &&
   prev.keySaved === next.keySaved &&
@@ -610,7 +625,7 @@ export default function Dashboard() {
           </span>
         );
       case "behavior":
-        return `${form.form.answerStyle === "concise" ? "口语短答" : "要点提纲"} · ${
+        return `${answerStyleLabel(form.form.answerStyle)} · ${
           form.form.triggerMode === "auto" ? "自动触发" : "手动触发"
         } · 浮层 ${Math.round(normalizeOpacity(form.form.overlayOpacity) * 100)}%`;
       case "save":

@@ -79,7 +79,7 @@ describe("normalizeSettings", () => {
         resume: "",
         projects: "",
         materialsChangedAt: 0,
-        answerStyle: "concise",
+        answerStyle: "pointed",
         triggerMode: "auto",
         // 新增 interviewMode 字段（视频默认）：整对象断言必须补上。
         interviewMode: "video",
@@ -112,7 +112,7 @@ describe("normalizeSettings", () => {
   it("空对象补齐全部默认字段", () => {
     const settings = normalizeSettings({});
     expect(settings.provider).toBe("openai");
-    expect(settings.answerStyle).toBe("concise");
+    expect(settings.answerStyle).toBe("pointed");
     expect(settings.triggerMode).toBe("auto");
     expect(settings.overlayOpacity).toBe(DEFAULT_OVERLAY_OPACITY);
     expect(settings.micDevice).toBe("");
@@ -219,9 +219,9 @@ describe("normalizeSettings", () => {
 
   it("answerStyle / triggerMode 非法值回落合法枚举", () => {
     expect(normalizeSettings({ answerStyle: "fancy" }).answerStyle).toBe(
-      "concise",
+      "pointed",
     );
-    expect(normalizeSettings({ answerStyle: 1 }).answerStyle).toBe("concise");
+    expect(normalizeSettings({ answerStyle: 1 }).answerStyle).toBe("pointed");
     expect(normalizeSettings({ triggerMode: "both" }).triggerMode).toBe(
       "auto",
     );

@@ -1,7 +1,7 @@
 import { isRecord } from "../lib/data";
 
 export type Provider = "openai" | "anthropic" | "gemini";
-export type AnswerStyle = "concise" | "outline";
+export type AnswerStyle = "pointed" | "concise" | "outline";
 export type TriggerMode = "auto" | "manual";
 
 /**
@@ -467,7 +467,7 @@ export const EMPTY_SETTINGS: Settings = {
   resume: "",
   projects: "",
   materialsChangedAt: 0,
-  answerStyle: "concise",
+  answerStyle: "pointed",
   triggerMode: "auto",
   interviewMode: DEFAULT_INTERVIEW_MODE,
   micDevice: "",
@@ -513,7 +513,12 @@ export function normalizeSettings(raw: unknown): Settings {
     resume: str("resume"),
     projects: str("projects"),
     materialsChangedAt: stamp("materialsChangedAt", 0),
-    answerStyle: value.answerStyle === "outline" ? "outline" : "concise",
+    answerStyle:
+      value.answerStyle === "outline"
+        ? "outline"
+        : value.answerStyle === "concise"
+          ? "concise"
+          : "pointed",
     triggerMode: value.triggerMode === "manual" ? "manual" : "auto",
     // 白名单校验：只认 video / phone，字段缺失（老配置）= 视频，行为与升级前一致。
     interviewMode: value.interviewMode === "phone" ? "phone" : "video",

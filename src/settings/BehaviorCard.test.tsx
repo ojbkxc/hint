@@ -19,14 +19,14 @@ function renderCard(form: Settings = makeForm()) {
 }
 
 describe("BehaviorCard —— 答案风格", () => {
-  it("默认选中口语短答，切换为提纲时 patch answerStyle", async () => {
+  it("默认选中分点口语，切换为提纲时 patch answerStyle", async () => {
     const user = userEvent.setup();
     const { patchLast } = renderCard();
 
     const select = screen.getByLabelText("答案风格") as HTMLSelectElement;
-    expect(select.value).toBe("concise");
+    expect(select.value).toBe("pointed");
     expect(
-      screen.getByRole("option", { name: "口语短答（可直接照念）" }),
+      screen.getByRole("option", { name: "分点口语（像真人分条说）" }),
     ).toBeInTheDocument();
 
     await user.selectOptions(select, "outline");
