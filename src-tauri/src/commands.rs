@@ -1219,9 +1219,9 @@ fn is_system_dir_target(path: &std::path::Path) -> bool {
     };
     ["WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"]
         .iter()
-        .filter_map(|key| std::env::var_os(key))
+        .filter_map(std::env::var_os)
         .filter_map(|root| std::path::PathBuf::from(root).canonicalize().ok())
-        .any(|root| target.starts_with(root))
+        .any(|root| target.starts_with(&root))
 }
 
 /// 导出会话到指定路径（用户通过保存对话框选的）。
@@ -2572,8 +2572,10 @@ mod tests {
     /// 与磁盘一致；用户自己粘贴 Key 时测任意端点不泄露已保存的秘密。
     #[test]
     fn fallback_key_must_stay_on_the_saved_endpoint() {
-        let mut disk = Settings::default();
-        disk.base_url = "https://api.example.com/v1/".to_string();
+        let disk = Settings {
+            base_url: "https://api.example.com/v1/".to_string(),
+            ..Default::default()
+        };
         let mut same = disk.clone();
         same.base_url = "  https://api.example.com/v1  ".to_string();
 
@@ -2717,11 +2719,16 @@ mod tests {
     /// 两种回答风格都要落进提示词，否则用户在设置页切换对截图不生效。
     #[test]
     fn capture_prompt_follows_answer_style() {
-        let mut settings = Settings::default();
-        settings.answer_style = AnswerStyle::Concise;
-        assert!(build_capture_system_prompt(&settings).contains("口语短答"));
-        settings.answer_style = AnswerStyle::Outline;
-        assert!(build_capture_system_prompt(&settings).contains("5-7 条要点"));
+        let concise = Settings {
+            answer_style: AnswerStyle::Concise,
+            ..Default::default()
+        };
+        assert!(build_capture_system_prompt(&concise).contains("口语短答"));
+        let outline = Settings {
+            answer_style: AnswerStyle::Outline,
+            ..Default::default()
+        };
+        assert!(build_capture_system_prompt(&outline).contains("5-7 条要点"));
     }
 }
 

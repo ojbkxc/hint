@@ -296,11 +296,13 @@ mod tests {
     #[test]
     fn worker_config_env_overrides_are_clamped_by_validate() {
         // 这些字段随 JSON 契约进入 worker；非法值不能让 worker 申请超大缓冲。
-        let mut config = WorkerConfig::default();
-        config.model_path = PathBuf::from("m");
-        config.tokens_path = PathBuf::from("t");
-        config.vad_path = PathBuf::from("v");
-        config.max_speech_seconds = 100_000.0;
+        let mut config = WorkerConfig {
+            model_path: PathBuf::from("m"),
+            tokens_path: PathBuf::from("t"),
+            vad_path: PathBuf::from("v"),
+            max_speech_seconds: 100_000.0,
+            ..Default::default()
+        };
         assert!(config.validate().is_err());
         config.max_speech_seconds = 30.0;
         config.min_silence_seconds = f32::NAN;

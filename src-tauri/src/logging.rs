@@ -44,15 +44,20 @@ impl FileSlot {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        if self.size + buf.len() as u64 > MAX_BYTES && !self.rotate_failed {
-            self.rotate();
-        }
         let file = self
             .file
             .as_mut()
             .ok_or_else(|| io::Error::other("日志文件不可用"))?;
         file.write_all(buf)?;
         self.size = self.size.saturating_add(buf.len() as u64);
+        // 写完再判超限：把这次写入连同之前的内容一起转进 hint.1.log，
+        // 轮转后的新 hint.log 是空文件、size 从 0 重新计数（测试
+        // `rotate_moves_current_log_to_backup` / `size_resets_after_rotate`
+        // 钉的就是这个语义；写前判会把首写超限块之前的「空文件」转成历史，
+        // 历史反而永远是空的，且当前文件会一直停在超限状态直到下次写入）。
+        if self.size > MAX_BYTES && !self.rotate_failed {
+            self.rotate();
+        }
         Ok(())
     }
 
@@ -234,7 +239,7 @@ mod tests {
     #[test]
     fn rotate_moves_current_log_to_backup() {
         let dir = temp_dir("rotate");
-        let slot = FileSlot::open(&dir).expect("open");
+        let mut slot = FileSlot::open(&dir).expect("open");
 
         // 写超过上限，触发轮转
         let big = vec![b'x'; (MAX_BYTES as usize) + 1024];
@@ -247,7 +252,7 @@ mod tests {
 
         // 历史文件应包含之前写入的内容
         let backup_text = std::fs::read(&backup).expect("读历史");
-        assert!(backup_text.len() > 0, "历史文件应包含轮转前的日志内容");
+        assert!(!backup_text.is_empty(), "历史文件应包含轮转前的日志内容");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

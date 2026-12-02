@@ -1417,30 +1417,19 @@ mod tests {
             -320.0, 100.0, w, h, area.0, area.1, area.2, area.3
         ));
 
-        // 恰好 1/3 在屏内（交集 = 1/3）→ **保留**（判据是 >=）
-        // 浮层 640 宽，从 x=-1280 开始 → 只有右 1280/640 错，实际交集 213.3…
-        // 精确构造：让交集面积恰好等于 total/3。
-        // total = 640×346 = 221440，1/3 ≈ 73813.3。
-        // 交集宽 = 640 × (1/3) / 346 … 用高度方向更直观：
-        // 浮层从 y = -h/3 开始 → 交集高 = h × 2/3，面积 = w × 2h/3 > total/3。
-        // 反过来从 y = 2h/3 起（浮层下半部分在屏外）→ 交集高 = h/3，
-        // 面积 = w × h/3 = total/3 → 恰好等于阈值。
+        // 交界附近（略高于 1/3）→ **保留**（判据是 >=）。
+        // 640×346 的 total/3 ≈ 73813.33 不是整数，「恰好等于」要用可整除的尺寸
+        // 才能精确构造（见 `overlay_geometry_fits_threshold_is_at_least`）；
+        // 这里用整数交集钉同一边界方向：浮层伸到工作区底部之外，
+        // 留在屏内的高度 = 116 → visible×3 = 640×116×3 = 222720 ≥ 221440 → 保留。
+        let y_kept = f64::from(area.3) - 116.0;
         assert!(
-            overlay_geometry_fits(
-                100.0,
-                100.0 + (2.0 * h / 3.0),
-                w,
-                h,
-                area.0,
-                area.1,
-                area.2,
-                area.3
-            ),
-            "交集恰好 1/3 时应保留（判据是 >=）"
+            overlay_geometry_fits(100.0, y_kept, w, h, area.0, area.1, area.2, area.3),
+            "交集略高于 1/3 时应保留"
         );
 
-        // 交集略小于 1/3 → 丢弃
-        let y_just_short = 100.0 + (2.0 * h / 3.0) + 1.0;
+        // 同样伸到工作区外，屏内只剩 115 高 → 640×115×3 = 220800 < 221440 → 丢弃。
+        let y_just_short = f64::from(area.3) - 115.0;
         assert!(
             !overlay_geometry_fits(100.0, y_just_short, w, h, area.0, area.1, area.2, area.3),
             "交集略小于 1/3 应丢弃"
@@ -1464,18 +1453,22 @@ mod tests {
         let area = (0i32, 0i32, 1920u32, 1040u32);
         let w = 600.0f64;
         let h = 300.0f64;
-        let total = w * h;
 
-        // 构造交集恰好等于 total/3：浮层下半 2/3 在屏外
-        let y = 100.0 + (2.0 * h / 3.0);
-        assert!(overlay_geometry_fits(
-            100.0, y, w, h, area.0, area.1, area.2, area.3
-        ));
+        // 构造交集恰好等于 total/3（total = w×h）：浮层的下 2/3 伸到工作区底部以外，
+        // 留在屏内的高度恰好 h/3 = 100 → visible = 600×100 = 60000 = total/3。
+        // 600 与 300 都能被 3 整除，比较两侧全是精确整数，没有浮点边界噪声——
+        // 「恰好等于」这一最容易被写成 `>` 的边界必须用无噪声的数字钉。
+        let y = f64::from(area.3) - h / 3.0;
+        assert!(
+            overlay_geometry_fits(100.0, y, w, h, area.0, area.1, area.2, area.3),
+            "交集恰好 1/3 时应保留（判据是 >=）"
+        );
 
-        // 同一位置，但浮层略高一点（交集略小于 1/3）
+        // 再往工作区外压 0.5：屏内只剩 99.5 高 → 600×99.5×3 = 179100 < 180000 → 丢弃
         let y2 = y + 0.5;
-        assert!(!overlay_geometry_fits(
-            100.0, y2, w, h, area.0, area.1, area.2, area.3
-        ));
+        assert!(
+            !overlay_geometry_fits(100.0, y2, w, h, area.0, area.1, area.2, area.3),
+            "交集略小于 1/3 应丢弃"
+        );
     }
 }

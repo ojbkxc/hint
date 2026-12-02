@@ -226,9 +226,12 @@ mod tests {
         let err = document_text(&folder.to_string_lossy()).unwrap_err();
         assert!(err.contains("文件夹"), "应提示选了文件夹，实际：{err}");
 
-        // 内容为空（有扩展名但提取不到文字）→ 给出扫描版 PDF 的处置
-        let blank_pdf = mk("blank.pdf", b"not a real pdf");
-        let err = document_text(&blank_pdf).unwrap_err();
+        // 提取成功但没有文字（纯空白内容）→ 给出扫描版 PDF 的处置。
+        // 原构造用垃圾字节伪造成「提取不到文字的 PDF」，但垃圾字节在 pdf-extract
+        // 那里是解析错误（走「解析 PDF 失败」分支），这条断言拿不到想要的消息；
+        // 空白 .txt 会真正走到 document_text 的 trim-empty 判定，确定命中本分支。
+        let blank_txt = mk("blank.txt", b"   \n\t ");
+        let err = document_text(&blank_txt).unwrap_err();
         assert!(
             err.contains("没有从文件里提取到文字"),
             "应说明没提取到文字，实际：{err}"
@@ -258,7 +261,8 @@ mod tests {
             for _ in 0..(size / (1024 * 1024)) {
                 f.write_all(&chunk).expect("写");
             }
-            let remaining = size % (1024 * 1024);
+            // 切片索引必须是 usize：size 是 u64，余量要先转换再切。
+            let remaining = (size % (1024 * 1024)) as usize;
             if remaining > 0 {
                 f.write_all(&chunk[..remaining]).expect("写余量");
             }
