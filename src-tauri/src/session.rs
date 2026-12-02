@@ -484,6 +484,9 @@ struct PendingRecovery {
 /// 一次会话内跨线程共享的状态。
 pub(crate) struct SessionShared {
     session_id: i64,
+    /// STT worker 客户端。分发线程独占调用 `transcribe`；这里另存一份句柄，
+    /// 让 [`stop_session`] 能直接 `abort()` 中止在途推理（见那里的说明）。
+    client: Arc<WorkerClient>,
     settings: Settings,
     trigger: TriggerMode,
     /// 电话模式标记：为真时闭出的段按 [`Self::phone_role`] 贴角色标签。
@@ -817,6 +820,7 @@ pub(crate) fn start_session(app: &AppHandle) -> Result<i64, String> {
 
     let shared = Arc::new(SessionShared {
         session_id,
+        client: Arc::clone(&client),
         trigger: settings.trigger_mode,
         settings,
         phone_mode,
@@ -1160,6 +1164,12 @@ pub(crate) fn stop_session(app: &AppHandle) -> Result<(), String> {
     } = runtime;
 
     shared.cancelled.store(true, Ordering::SeqCst);
+    // 中止在途 STT 推理：分发线程此刻可能阻塞在 `transcribe` 的 HTTP 读循环里
+    // （单次推理超时 120 秒）。`abort` 只写原子标志、不抢 worker 的 state 锁，
+    // 读循环在下一次轮询（≤250ms）就会放弃请求并回收 worker——不打断的话，
+    // 会话结束后 worker 进程还会残留最多两分钟（占着 1–3GB 内存），下次开始
+    // 会话又要等它冷启。分发线程随后在循环顶部看到 cancelled 并退出。
+    shared.client.abort();
     {
         // 会话结束：清空断线恢复状态，不再跑补录推理。
         let mut recovery = lock(&shared.recovery);
@@ -1517,7 +1527,11 @@ fn dispatcher_loop(
         match jobs.recv_timeout(Duration::from_secs(1)) {
             Ok(job) => process_job(&app, &shared, &client, job),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if client.idle_for().is_some_and(|idle| idle > WORKER_IDLE) {
+                // 只在 worker 还活着时判定回收：`stop()` 之后 `last_used` 不再
+                // 更新，`idle_for` 会一直超阈值——不判 `is_running` 的话每秒都会
+                // 打一条「空闲超过 5 分钟」并重复 stop，日志被刷屏（实测一个
+                // 长时间挂着的会话能刷出上万条）。
+                if client.is_running() && client.idle_for().is_some_and(|idle| idle > WORKER_IDLE) {
                     tracing::info!("空闲超过 5 分钟，回收语音 worker");
                     client.stop();
                 }
@@ -1545,7 +1559,11 @@ fn process_job(app: &AppHandle, shared: &Arc<SessionShared>, client: &WorkerClie
     // 实测同一段中文音频，auto/zh/en/ja/ko/yue 六个值输出逐字相同，强制
     // ja/ko 也照样输出中文——SenseVoice 自己判语言。设置项已从 UI 移除，
     // 这里传的是配置里的历史值（默认 zh），保留只为不破坏 worker 的入参契约。
-    let result = client.transcribe(&job.wav, &shared.settings.stt_language);
+    //
+    // 传会话级取消标志：`stop_session` 置位后，即便本段推理已经开始，
+    // HTTP 读循环也会在 ≤250ms 内中止（否则 worker 要残留到 120 秒超时）。
+    let result =
+        client.transcribe_with_cancel(&job.wav, &shared.settings.stt_language, &shared.cancelled);
     match result {
         Ok(transcript) => {
             let text = transcript.text.trim().to_string();
@@ -1618,15 +1636,33 @@ fn run_recovery(
     };
     let (frames, live_texts) = {
         let recovery = lock(&shared.recovery);
-        let tracker = match pending.channel {
-            Channel::Interviewer => &recovery.interviewer,
-            Channel::Me => &recovery.me,
-        };
         let start = pending.resume_from_ms.max(pending.outage.start_ms);
         let end = pending.outage.recovered_at_ms.unwrap_or(start);
-        let frames = tracker.ring().range(start, end);
+        // **电话模式只有一条混音**：所有音频都喂在 interviewer 槽位的环形缓冲里
+        // （角色只在闭段时贴标签）。补录「我」轮的窗口时若去读 me 槽位的 ring，
+        // 那里从来没被喂过音频 → frames 恒空，窗口被静默丢弃——这就是
+        // 「Me tracker 从不喂音频」的实际后果。所以电话模式一律从 interviewer
+        // 槽位取音频；视频模式仍按通道取。
+        //
+        // 为什么不干脆把同一块音频同时喂给两个 tracker：`on_audio` 兼作 stall
+        // 看门狗，电话模式下「我」轮可能几分钟才产生一次识别结果，双喂会让
+        // me tracker 在面试官连续说话时误判 stall 并 abort worker。只借音频
+        // （ring）不借判定，是这里要的语义。
+        let frame_tracker = if shared.phone_mode {
+            &recovery.interviewer
+        } else {
+            match pending.channel {
+                Channel::Interviewer => &recovery.interviewer,
+                Channel::Me => &recovery.me,
+            }
+        };
+        let frames = frame_tracker.ring().range(start, end);
         // 只比较窗口附近的实时文本：把很久之后的文本也算进来会误判重复。
-        let live = tracker.live_texts_between(start - 5_000, end + 5_000);
+        // 电话模式两路的 live final 都参与去重（问题段与「我」段都可能覆盖窗口）。
+        let mut live = frame_tracker.live_texts_between(start - 5_000, end + 5_000);
+        if shared.phone_mode {
+            live.extend(recovery.me.live_texts_between(start - 5_000, end + 5_000));
+        }
         (frames, live)
     };
     if frames.is_empty() {
@@ -1655,7 +1691,9 @@ fn run_recovery(
         let wav = encode_wav(&clip.samples);
         // 语言提示与实时识别共用同一份设置（见 `process_job` 的说明：
         // 该参数对 SenseVoice 基本无效，传值只为满足 worker 入参契约）。
-        match client.transcribe(&wav, &shared.settings.stt_language) {
+        // 同样传会话级取消标志：停止会话后补录不再等 120 秒推理超时。
+        match client.transcribe_with_cancel(&wav, &shared.settings.stt_language, &shared.cancelled)
+        {
             Ok(transcript) => {
                 let text = transcript.text.trim().to_string();
                 if text.is_empty() {
@@ -2054,6 +2092,40 @@ fn salvage_text(outcome: &AnswerOutcome) -> String {
     }
 }
 
+/// 中断/失败的部分答案指标：只有首字耗时可信（流被中断，没有完整总时长）。
+fn partial_answer_metrics(ttft_ms: Option<u64>) -> AnswerMetrics {
+    AnswerMetrics {
+        ttft_ms: ttft_ms.map(|value| value as i64),
+        total_ms: None,
+        token_in: None,
+        token_out: None,
+    }
+}
+
+/// 把一条答案写进会话记录；失败只记日志，不影响调用方的主流程。
+///
+/// 取消与「非取消失败」两条路径共用（见 [`finish_answer`]）：两者的共同点是
+/// **已经生成的那部分内容用户看到过**，必须能在复盘里找到。
+fn persist_answer_record(
+    app: &AppHandle,
+    shared: &SessionShared,
+    question_segment_id: Option<i64>,
+    text: &str,
+    model: &str,
+    metrics: AnswerMetrics,
+    what: &str,
+) {
+    let state = app.state::<AppState>();
+    let store = lock(&state.store);
+    if let Err(error) =
+        store.add_answer(shared.session_id, question_segment_id, text, model, metrics)
+    {
+        tracing::warn!(%error, "保存{what}失败");
+    } else {
+        tracing::info!(chars = text.chars().count(), "已保存{what}");
+    }
+}
+
 fn finish_answer(
     app: &AppHandle,
     shared: &Arc<SessionShared>,
@@ -2087,13 +2159,11 @@ fn finish_answer(
         // 只有「已完成的全文」或「失败但已生成的部分」才值得落库；空内容不写。
         let salvaged = salvage_text(&outcome);
         if !salvaged.is_empty() {
-            let state = app.state::<AppState>();
-            let store = lock(&state.store);
             let model = match &outcome {
                 AnswerOutcome::Completed(stats) if !stats.model.trim().is_empty() => {
                     stats.model.clone()
                 }
-                _ => model_hint.unwrap_or_default(),
+                _ => model_hint.clone().unwrap_or_default(),
             };
             let metrics = match &outcome {
                 AnswerOutcome::Completed(stats) => AnswerMetrics {
@@ -2103,28 +2173,22 @@ fn finish_answer(
                     token_out: None,
                 },
                 // 中断的部分答案没有完整耗时，只记首字（有就记）。
-                AnswerOutcome::Failed { ttft_ms, .. } => AnswerMetrics {
-                    ttft_ms: ttft_ms.map(|v| v as i64),
-                    total_ms: None,
-                    token_in: None,
-                    token_out: None,
-                },
+                AnswerOutcome::Failed { ttft_ms, .. } => partial_answer_metrics(*ttft_ms),
             };
-            if let Err(error) = store.add_answer(
-                shared.session_id,
+            let what = if shared.cancelled.load(Ordering::Acquire) {
+                "中断时生成的部分答案（会话停止）"
+            } else {
+                "中断时生成的部分答案（被新一轮取代）"
+            };
+            persist_answer_record(
+                app,
+                shared,
                 question_segment_id,
                 &salvaged,
                 &model,
                 metrics,
-            ) {
-                tracing::warn!(%error, "保存中断时的部分答案失败");
-            } else {
-                tracing::info!(
-                    chars = salvaged.chars().count(),
-                    cancelled_by_stop = shared.cancelled.load(Ordering::Acquire),
-                    "已保存中断时生成的部分答案"
-                );
-            }
+                what,
+            );
         }
         return;
     }
@@ -2176,6 +2240,21 @@ fn finish_answer(
             // 会话状态保持 listening：音频正常时一次 LLM 失败不等于面试结束。
             tracing::warn!(%message, "生成回答失败");
             let partial = partial.trim().to_string();
+            // **非取消的失败也要落库**：上面的提示文案已经告诉用户
+            // 「已保留已生成内容」，但此前只有取消分支写库——UI 说保留了，
+            // 复盘记录里却找不到这段答案。指标只记首字（流被中断，没有完整
+            // 总时长），与取消分支同一口径。
+            if !partial.is_empty() {
+                persist_answer_record(
+                    app,
+                    shared,
+                    question_segment_id,
+                    &partial,
+                    model_hint.as_deref().unwrap_or(""),
+                    partial_answer_metrics(ttft_ms),
+                    "生成失败时的部分答案",
+                );
+            }
             let action = if retryable {
                 "点浮层「重新生成」或按 Ctrl+Shift+A 重试"
             } else {
@@ -2344,6 +2423,22 @@ mod tests {
             segment_id: None,
             is_regenerate: false,
         }
+    }
+
+    /// 部分答案的指标口径：只有首字耗时，没有完整总时长。
+    ///
+    /// 判据写错（比如把 total_ms 填成 0）会让复盘页显示「0ms 完成」——
+    /// 一段被中断的答案看起来像瞬间生成完的，误导排障。
+    #[test]
+    fn partial_answer_metrics_only_records_ttft() {
+        let metrics = partial_answer_metrics(Some(1_234));
+        assert_eq!(metrics.ttft_ms, Some(1_234));
+        assert_eq!(metrics.total_ms, None, "中断的流没有完整总时长");
+        assert_eq!(metrics.token_in, None);
+        assert_eq!(metrics.token_out, None);
+
+        let empty = partial_answer_metrics(None);
+        assert_eq!(empty.ttft_ms, None, "一个增量都没收到时不编造首字耗时");
     }
 
     #[test]

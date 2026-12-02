@@ -149,11 +149,29 @@ impl Write for RotatingWriter {
     }
 }
 
-/// 构造过滤器：读 `HINT_LOG` 环境变量，未设置时用默认。
+/// 构造过滤器：优先读 `HINT_LOG` 环境变量（本项目的文档口径），其次
+/// `RUST_LOG`（tracing 生态惯例），都没有时用默认。
+///
+/// 此前代码只调 `EnvFilter::try_from_default_env()`（只读 `RUST_LOG`），
+/// 而注释与文档承诺的是 `HINT_LOG`——用户按文档设置后毫无效果，日志级别
+/// 静默保持默认。这里把两者统一：`HINT_LOG` 优先，`RUST_LOG` 作为兼容兜底。
 ///
 /// 只在 `init` 里调用一次，**不在每条日志上求值**——否则每条日志都要解析一次
 /// 环境变量，代价随日志量线性增长。
 fn env_filter() -> tracing_subscriber::EnvFilter {
+    if let Some(spec) = std::env::var("HINT_LOG")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    {
+        return match tracing_subscriber::EnvFilter::try_new(&spec) {
+            Ok(filter) => filter,
+            Err(error) => {
+                // 规则写错不该让日志系统起不来：退回默认，并在 stderr 提示。
+                eprintln!("HINT_LOG 过滤规则无法解析（{error}），改用默认级别");
+                tracing_subscriber::EnvFilter::new("hint=info")
+            }
+        };
+    }
     tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("hint=info"))
 }

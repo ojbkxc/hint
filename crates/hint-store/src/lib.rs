@@ -103,13 +103,73 @@ CREATE TABLE IF NOT EXISTS profiles (
 /// 由 user_version 保证（只会执行一次）。
 const SCHEMA_V2: &str = "ALTER TABLE segments ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0;";
 
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
+/// V3：给 `answers.question_segment_id` 补索引。
+///
+/// 这个外键声明了 `ON DELETE SET NULL`：删除一条提问段落时，SQLite 必须找出
+/// 所有引用它的答案并回写 NULL。没有索引就是**全表扫 answers**——会话攒多
+/// 之后「删一条转录」会明显变慢；复盘页按问题找答案的查询同样受益。
+const SCHEMA_V3: &str =
+    "CREATE INDEX IF NOT EXISTS idx_answers_question_segment ON answers(question_segment_id);";
+
+/// 一步 schema 迁移。
+///
+/// 为什么 V2 是代码而不是裸 SQL：`ALTER TABLE ... ADD COLUMN` 在列已存在时
+/// 会报错。正常升级路径不会遇到，但「user_version 落后于真实 schema」的库
+/// （被外部工具改过、或旧版迁移中途失败）会因此**永久打不开**——每次启动
+/// 都判迁移失败、退回内存库，历史记录再也读不出来。先查 `PRAGMA table_info`
+/// 再决定是否 ALTER，把这类库直接推进到最新版本、保留全部旧数据。
+enum Migration {
+    /// 一段幂等 SQL（建表/建索引都用 `IF NOT EXISTS`）。
+    Batch(&'static str),
+    /// V2：segments 补 `recovered` 列（列已存在则跳过）。
+    AddRecoveredColumn,
+}
+
+impl Migration {
+    fn apply(&self, conn: &Connection) -> rusqlite::Result<()> {
+        match self {
+            Migration::Batch(sql) => conn.execute_batch(sql),
+            Migration::AddRecoveredColumn => {
+                if !column_exists(conn, "segments", "recovered")? {
+                    conn.execute_batch(SCHEMA_V2)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// 表上是否已有某一列。
+fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+const MIGRATIONS: &[Migration] = &[
+    Migration::Batch(SCHEMA_V1),
+    Migration::AddRecoveredColumn,
+    Migration::Batch(SCHEMA_V3),
+];
 
 /// 存储层错误。
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("数据库错误：{0}")]
     Sqlite(#[from] rusqlite::Error),
+
+    /// schema 迁移失败（已回滚到迁移前的版本，磁盘上的旧库未被破坏）。
+    ///
+    /// 单独成一种错误：调用方要能区分「文件打不开」与「迁移失败」——前者
+    /// 通常是占用/权限，后者升级后重试即可。混在 `Sqlite` 里只能靠字符串猜。
+    #[error("数据库迁移失败（目标版本 {version}，已回滚、旧库保留）：{message}")]
+    Migration { version: i64, message: String },
 
     #[error("未找到会话 {0}")]
     SessionNotFound(i64),
@@ -269,6 +329,36 @@ impl Store {
     /// 打开内存数据库，仅用于测试与临时场景。
     pub fn open_in_memory() -> Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    /// 只读打开已有数据库：**不建表、不迁移、不写任何落盘状态**。
+    ///
+    /// 给诊断（`--doctor` / 设置页「环境自检」）用：它只需要看 `user_version`、
+    /// `integrity_check` 与数据健康摘要。用 [`Store::open`] 会顺带执行迁移，
+    /// 让「诊断」变成有副作用的操作——而且恰好是迁移失败的库最需要诊断，
+    /// 打开报告就等于把失败再重演一遍。
+    ///
+    /// WAL 库的只读连接需要 `-shm` 文件可读（或目录可写才能创建它）。极端
+    /// 情况下纯只读打开会失败，此时退回「读写连接 + `PRAGMA query_only`」：
+    /// 仍然拒绝一切写入（包括 DDL），只是允许 SQLite 建 `-shm` 辅助文件。
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+        match Connection::open_with_flags(path, flags) {
+            Ok(conn) => {
+                conn.busy_timeout(Duration::from_secs(5))?;
+                Ok(Self { conn })
+            }
+            Err(_) => {
+                let conn = Connection::open(path)?;
+                conn.busy_timeout(Duration::from_secs(5))?;
+                // 连接级只读：即使调用方误用写接口也会被 SQLite 拒绝。
+                conn.execute_batch("PRAGMA query_only = ON;")?;
+                Ok(Self { conn })
+            }
+        }
     }
 
     fn from_connection(conn: Connection) -> Result<Self> {
@@ -920,12 +1010,37 @@ fn now_ms() -> i64 {
 
 /// 按 `PRAGMA user_version` 依次执行未应用的迁移。
 fn migrate(conn: &Connection) -> Result<()> {
+    migrate_with(conn, MIGRATIONS)
+}
+
+/// [`migrate`] 的可注入版本：`migrations` 由调用方给出，便于单测「某一步
+/// 失败时旧库不被破坏、错误带版本号」。
+///
+/// 每一步单独一个事务（`BEGIN … user_version … COMMIT`）：
+/// - 失败时 `ROLLBACK`，**已应用的步骤保持、失败的那一步整体不生效**；
+/// - 旧库原样留在磁盘上（下一个版本修好迁移后能继续升级，数据不丢）；
+/// - 错误携带目标版本，调用方/日志能指出是哪一步。
+///
+/// 旧实现把所有步骤拼成一条 `BEGIN; …; COMMIT;` 交给 `execute_batch`：
+/// 中途失败时事务悬空、错误没有版本信息，调用方也无从判断库处在哪个版本。
+fn migrate_with(conn: &Connection, migrations: &[Migration]) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+    for (index, migration) in migrations.iter().enumerate().skip(version as usize) {
         let next_version = index as i64 + 1;
-        conn.execute_batch(&format!(
-            "BEGIN;\n{sql}\nPRAGMA user_version = {next_version};\nCOMMIT;"
-        ))?;
+        let applied = (|| -> rusqlite::Result<()> {
+            conn.execute_batch("BEGIN;")?;
+            migration.apply(conn)?;
+            conn.execute_batch(&format!("PRAGMA user_version = {next_version};"))?;
+            conn.execute_batch("COMMIT;")
+        })();
+        if let Err(error) = applied {
+            // 回滚失败（极少见）也不覆盖原始错误：库会在下次打开时重试。
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(StoreError::Migration {
+                version: next_version,
+                message: error.to_string(),
+            });
+        }
     }
     Ok(())
 }
@@ -1505,6 +1620,119 @@ mod tests {
         // 版本数必须等于迁移脚本个数（V2 加列后不再硬编码 1，
         // 以后加 V3 只改 MIGRATIONS 常量）。
         assert_eq!(version as usize, MIGRATIONS.len());
+    }
+
+    /// 某一步迁移失败时：已提交的步骤保留、失败步骤回滚、错误带目标版本。
+    ///
+    /// ## 为什么必须钉住
+    ///
+    /// 旧实现把所有步骤拼成一条 `BEGIN; …; COMMIT;`：中途失败时事务悬空、
+    /// 错误没有版本信息。用户侧的表现是「打开失败 → 退回内存库」，而排查者
+    /// 不知道库停在哪一版、也不知道旧数据还在不在。
+    #[test]
+    fn migration_failure_rolls_back_and_reports_version() {
+        let conn = Connection::open_in_memory().expect("内存库");
+        // 第一步正常建表，第二步故意失败（对不存在的表 ALTER）。
+        let steps = [
+            Migration::Batch(SCHEMA_V1),
+            Migration::Batch("ALTER TABLE does_not_exist ADD COLUMN x INTEGER;"),
+        ];
+        let error = migrate_with(&conn, &steps).expect_err("应报告迁移失败");
+        match error {
+            StoreError::Migration { version, .. } => {
+                assert_eq!(version, 2, "错误应带目标版本，便于定位失败的那一步");
+            }
+            other => panic!("应是 Migration 错误，实际：{other}"),
+        }
+        // 失败的一步已回滚：user_version 停在 1（第一步已提交）。
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("读版本");
+        assert_eq!(version, 1, "失败步骤不得推进版本号");
+        // 第一步建的表仍在（旧库不被破坏，修好迁移后下次打开可继续升级）。
+        let sessions_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("数表");
+        assert_eq!(sessions_table, 1, "已提交的步骤不得被回滚");
+    }
+
+    /// 「schema 已领先于 user_version」的库必须能被治好。
+    ///
+    /// 形态：`recovered` 列已经存在，但 `user_version` 停在 1（旧版迁移中途
+    /// 失败、或外部工具改过库）。旧实现直接 `ALTER TABLE ... ADD COLUMN` 会报
+    /// duplicate column → 每次启动都判迁移失败 → **永久退回内存库**，历史
+    /// 记录再也读不出来。现在先查列再决定是否 ALTER。
+    #[test]
+    fn schema_ahead_of_user_version_is_healed() {
+        let conn = Connection::open_in_memory().expect("内存库");
+        conn.execute_batch(SCHEMA_V1).expect("建 V1 表");
+        conn.execute_batch(SCHEMA_V2).expect("手工补上 V2 列");
+        conn.execute_batch("PRAGMA user_version = 1;")
+            .expect("标记 V1");
+
+        migrate(&conn).expect("这类库必须能升级，而不是每次启动都判迁移失败");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("读版本");
+        assert_eq!(version as usize, MIGRATIONS.len());
+        // V3 的索引也建出来了（answers.question_segment_id）。
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type='index' AND name='idx_answers_question_segment'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("查索引");
+        assert_eq!(index, 1, "V3 应补上 question_segment_id 索引");
+    }
+
+    /// 只读打开**不触发迁移**：诊断（doctor / 环境自检）看旧库不能顺手升级它。
+    ///
+    /// 用 `Store::open` 做诊断会把「迁移失败」在诊断时重演一遍，还会让只读的
+    /// 诊断变成有副作用的操作。
+    #[test]
+    fn open_read_only_does_not_migrate() {
+        let path = std::env::temp_dir().join(format!(
+            "hint-store-readonly-test-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        {
+            // 手工造一个 V1 库（user_version=1，没有 recovered 列）。
+            let conn = Connection::open(&path).expect("建文件库");
+            conn.execute_batch(SCHEMA_V1).expect("建 V1 表");
+            conn.execute_batch("PRAGMA user_version = 1;")
+                .expect("标记 V1");
+        }
+        {
+            let store = Store::open_read_only(&path).expect("只读打开");
+            let version: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("读版本");
+            assert_eq!(version, 1, "只读打开不得推进版本（即不得执行迁移）");
+            assert!(
+                !column_exists(&store.conn, "segments", "recovered").expect("读列"),
+                "只读打开不得改 schema"
+            );
+        }
+        {
+            // 正常（读写）打开才迁移到最新。
+            let store = Store::open(&path).expect("读写打开并迁移");
+            let version: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("读版本");
+            assert_eq!(version as usize, MIGRATIONS.len());
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 
     /// `user_version = 0`（全新空库）一路升到最新：每个新用户都走这条路。

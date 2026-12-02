@@ -148,6 +148,22 @@ impl WorkerClient {
     /// 失败（连接错误、超时、进程退出、5xx）后 worker 会被丢弃，
     /// 下一次调用自动冷启。
     pub fn transcribe(&self, wav: &[u8], language: &str) -> Result<Transcript> {
+        // 永不置位的取消标志：行为与旧签名完全一致。
+        static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
+        self.transcribe_with_cancel(wav, language, &NEVER_CANCELLED)
+    }
+
+    /// 与 [`WorkerClient::transcribe`] 相同，但额外接受一个**协作取消**标志：
+    /// `cancel` 置位后当前请求会在下一次读取轮询（≤250ms）中止，并回收 worker。
+    ///
+    /// 会话停止用它及时打断在途推理：`stop_session` 只置位标志、不抢 `state`
+    /// 锁，分发线程随后看到取消并退出，worker 不会残留到 120 秒推理超时。
+    pub fn transcribe_with_cancel(
+        &self,
+        wav: &[u8],
+        language: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Transcript> {
         crate::types::validate_language(language)?;
         if wav.len() < crate::wav::HEADER_BYTES {
             return Err(SttError::InvalidInput {
@@ -184,8 +200,8 @@ impl WorkerClient {
         // 网络请求最长 120s；失败时必须在**释放锁之后**再回收进程，
         // 否则 `stop_process` 的等待会一直占着锁，`stop()` 只能干等到请求
         // 结束，拖慢「结束面试」。这里先拿结果、尽快释放锁，再停止进程。
-        // `abort()` 置位后 post_wav 会在下一次轮询中止（无需等待 120s 超时）。
-        let outcome = post_wav(running, wav, language, &self.abort);
+        // `abort()` / `cancel` 置位后 post_wav 会在下一次轮询中止（无需等待 120s 超时）。
+        let outcome = post_wav(running, wav, language, &self.abort, cancel);
         // 请求层面的拒绝（WAV 格式不符、语言不支持）说明 worker 本身是健康的：
         // 顺手丢弃它会让下一段音频重新冷启（加载 239MB 模型约 2.5 秒），
         // 实时提词会因此明显卡顿。其余失败一律丢弃，下次冷启。
@@ -196,7 +212,7 @@ impl WorkerClient {
         let dead = discard.then(|| guard.take()).flatten();
         drop(guard);
         if let Some(mut dead) = dead {
-            // 任何失败（含被 abort 打断）都丢弃 worker：状态未知，下次冷启。
+            // 任何失败（含被 abort / cancel 打断）都丢弃 worker：状态未知，下次冷启。
             stop_process(&mut dead);
         }
 
@@ -225,8 +241,11 @@ impl WorkerClient {
     /// 立即返回（不阻塞、不抢 `state` 锁）：置位后 [`WorkerClient::transcribe`]
     /// 会在下一次读取轮询时放弃当前请求并回收 worker，下次调用自动冷启。
     ///
-    /// 看门狗用它打断可能已挂死（推理超过 15 秒无结果）的请求——如果不打断，
-    /// `transcribe` 会持锁等到 120 秒超时，期间的看门狗判定无法落地。
+    /// 两个调用方：STT 看门狗（打断可能挂死——推理超过 15 秒无结果——的请求，
+    /// 否则 `transcribe` 会持锁等到 120 秒超时）；会话停止（`stop_session`，
+    /// 避免 worker 进程在会话结束后残留最多两分钟）。会话停止更推荐用
+    /// [`WorkerClient::transcribe_with_cancel`] 的取消标志——那是粘性的，
+    /// 不会被「下一次 transcribe 清 abort」的时序吃掉。
     pub fn abort(&self) {
         self.abort.store(true, Ordering::SeqCst);
     }
@@ -487,6 +506,7 @@ fn post_wav(
     wav: &[u8],
     language: &str,
     abort: &AtomicBool,
+    cancel: &AtomicBool,
 ) -> Result<Transcript> {
     let address = format!("127.0.0.1:{}", running.port);
     let mut stream = TcpStream::connect(&address).map_err(|error| SttError::Worker {
@@ -519,9 +539,16 @@ fn post_wav(
     let mut response = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
+        // 两个中断源：看门狗（abort）与会话停止（cancel）。都只写原子标志，
+        // 读循环每 ≤250ms（READ_POLL）检查一次，不阻塞关闭流程。
         if abort.load(Ordering::SeqCst) {
             return Err(SttError::Worker {
                 message: "inference aborted by the watchdog".into(),
+            });
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(SttError::Worker {
+                message: "inference cancelled (session stopped)".into(),
             });
         }
         match stream.read(&mut chunk) {

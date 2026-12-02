@@ -248,7 +248,10 @@ pub(crate) fn collect(app_data_dir: &Path) -> String {
     let _ = writeln!(out, "【会话数据库】");
     let _ = writeln!(out, "  文件：{}", db_path.display());
     if db_path.exists() {
-        match hint_store::Store::open(&db_path) {
+        // **只读打开**：诊断不能触发迁移。用 `Store::open` 会在旧库上顺带
+        // 执行 schema 升级——把「诊断」变成有副作用的操作，而且恰好是迁移
+        // 失败的库最需要诊断，打开报告就等于把失败再重演一遍。
+        match hint_store::Store::open_read_only(&db_path) {
             Ok(store) => {
                 let version: i64 = store
                     .connection()
@@ -488,10 +491,135 @@ fn dir_size(path: &Path) -> u64 {
 /// 从日志尾部取 WARN/ERROR 行。
 ///
 /// 筛选与截断规则在 `hint_core::diagnostics::tail_warnings`（那边有单测，
-/// 壳层这边只在 CI 上过 clippy/编译，测不了）。
+/// 壳层这边只在 CI 上过 clippy/编译，测不了）；取出的每一行再经过
+/// [`redact_log_line`] 脱敏。
 fn tail_warnings(path: &Path, max_lines: usize) -> Result<Vec<String>, String> {
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    Ok(hint_core::diagnostics::tail_warnings(&text, max_lines))
+    Ok(hint_core::diagnostics::tail_warnings(&text, max_lines)
+        .into_iter()
+        .map(|line| redact_log_line(&line))
+        .collect())
+}
+
+/// 日志行里需要脱敏的标记（大小写不敏感匹配，匹配后**保留标记本身**、
+/// 值替换成 `***`，这样报告里还能看出是哪个字段被隐藏了）。
+const SENSITIVE_MARKERS: [&str; 8] = [
+    "bearer ",
+    "sk-",
+    "api_key=",
+    "apikey=",
+    "access_token=",
+    "token=",
+    "secret=",
+    "key=",
+];
+
+/// 值终止符：空白或常见的标点/引号（日志里的值总是被这些包围）。
+fn is_value_end(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';' | '&' | '，' | '。' | '、' | '；'
+        )
+}
+
+/// 把日志尾部的一行做脱敏，再进诊断报告。
+///
+/// ## 为什么必须做
+///
+/// 报告是「随手转发给支持」的东西，而日志行里可能带：
+/// - **完整请求 URL**：reqwest 的错误 Display 会内嵌
+///   `https://内网网关.example/v1/chat/completions`——自建网关域名本身
+///   就是内部信息（设置区已经只报「是否填写」，日志区不能漏）；
+/// - **密钥类片段**：`Authorization: Bearer <token>`、`?key=<API key>`
+///   （部分厂商把 Key 放 query）等。
+///
+/// ## 规则
+///
+/// - `http(s)://…` → 只留协议前缀，其余替换成 `***`；
+/// - 敏感标记（Bearer / sk- / *_key= / token= / secret=）后的值 → `***`；
+/// - 标记要求左边界（前一字符不是字母/数字），避免 `hotkey=` 命中 `key=`、
+///   `task-` 命中 `sk-` 这类误伤。
+fn redact_log_line(line: &str) -> String {
+    let masked = mask_urls(line);
+    let lower = masked.to_ascii_lowercase();
+    let mut out = String::with_capacity(masked.len());
+    let mut cursor = 0usize;
+    while cursor < masked.len() {
+        let next = SENSITIVE_MARKERS
+            .iter()
+            .copied()
+            .filter_map(|marker| find_marker(&lower, marker, cursor).map(|index| (index, marker)))
+            .min_by_key(|(index, _)| *index);
+        let Some((start, marker)) = next else {
+            out.push_str(&masked[cursor..]);
+            break;
+        };
+        out.push_str(&masked[cursor..start]);
+        let value_start = start + marker.len();
+        // 保留标记本身（含原始大小写，如 `Bearer` / `key=`），只隐藏值。
+        out.push_str(&masked[start..value_start]);
+        let value_end = masked[value_start..]
+            .find(is_value_end)
+            .map(|offset| value_start + offset)
+            .unwrap_or(masked.len());
+        if value_end > value_start {
+            out.push_str("***");
+        }
+        cursor = value_end;
+    }
+    out
+}
+
+/// URL 的终止符：空白或收尾标点。与 [`is_value_end`] 的区别是**不含 `&`**——
+/// URL 的 query 由 `&` 串联多个参数，遇 `&` 停会把 `&next=…` 这段漏在报告里。
+fn is_url_end(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';' | '，' | '。' | '、' | '；'
+        )
+}
+
+/// 把 `line` 里所有 `http(s)://` 开头的 URL 替换成 `协议://***`。
+fn mask_urls(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    loop {
+        let https = rest.find("https://");
+        let http = rest.find("http://");
+        let Some(index) = https.into_iter().chain(http).min() else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..index]);
+        let after = &rest[index..];
+        let scheme_len = if after.starts_with("https://") { 8 } else { 7 };
+        out.push_str(&after[..scheme_len]);
+        out.push_str("***");
+        let tail = &after[scheme_len..];
+        let end = tail.find(is_url_end).unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+}
+
+/// 在 `lower` 里从 `from` 开始找 `marker`，且要求左边界干净
+/// （前一字符不是字母/数字，避免子串误命中）。
+fn find_marker(lower: &str, marker: &str, from: usize) -> Option<usize> {
+    let mut cursor = from;
+    while let Some(offset) = lower[cursor..].find(marker) {
+        let index = cursor + offset;
+        let boundary_ok = index == 0
+            || !lower[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if boundary_ok {
+            return Some(index);
+        }
+        cursor = index + marker.len();
+    }
+    None
 }
 
 /// 尝试把输出挂到调用方控制台。
@@ -581,4 +709,103 @@ fn attach_parent_console() -> bool {
 /// 收集信息时顺手搬 241 MB 会让「诊断」变成有副作用的操作。
 pub(crate) fn model_root_for_report(app_data_dir: &Path) -> PathBuf {
     crate::model_root_path(app_data_dir).unwrap_or_else(|| app_data_dir.join("voice"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// URL 整体脱敏：只留协议，路径/域名/query 都不进报告。
+    ///
+    /// 报告会被用户随手转发；自建网关域名（内网地址）与 query 里的 Key
+    /// 都属于「不该出现在别人屏幕上」的信息。
+    #[test]
+    fn redaction_masks_full_urls() {
+        let line = "2026-01-01T00:00:00Z  WARN 请求失败 error sending request for url (https://gw.internal.example/v1/chat?key=abc123)";
+        let redacted = redact_log_line(line);
+        assert!(
+            !redacted.contains("gw.internal.example"),
+            "网关域名不得出现在报告里：{redacted}"
+        );
+        assert!(!redacted.contains("abc123"), "URL 里的 key 参数同样要隐藏");
+        assert!(
+            redacted.contains("https://***"),
+            "应保留协议便于判断直连/加密"
+        );
+        assert!(redacted.contains("请求失败"), "正文其余部分原样保留");
+
+        // 多个 URL、http 与 https 混排
+        let line = "http://a.example/x 与 https://b.example/y";
+        let redacted = redact_log_line(line);
+        assert_eq!(redacted, "http://*** 与 https://***");
+
+        // query 的 `&` 不是终止符：`&z=2` 这段不能漏出报告
+        let line = "https://a.example/x?y=1&z=2 完成";
+        let redacted = redact_log_line(line);
+        assert_eq!(redacted, "https://*** 完成");
+    }
+
+    /// 密钥类片段：Bearer token、sk- key、*_key=/token= 的值全部替换成 ***。
+    #[test]
+    fn redaction_masks_secret_fragments() {
+        let cases = [
+            ("Authorization: Bearer sk-live-abcdef123456", "abcdef123456"),
+            ("key=sk-proj-9f8e7d6c5b4a", "9f8e7d6c5b4a"),
+            ("api_key=topsecretvalue", "topsecretvalue"),
+            ("access_token=ya29.tokenvalue", "ya29.tokenvalue"),
+            ("secret=hidden-value", "hidden-value"),
+        ];
+        for (line, secret) in cases {
+            let redacted = redact_log_line(line);
+            assert!(
+                !redacted.contains(secret),
+                "密钥片段不得出现在报告里：{line} → {redacted}"
+            );
+            assert!(
+                redacted.contains("***"),
+                "应替换成 ***：{line} → {redacted}"
+            );
+        }
+    }
+
+    /// 不误伤：`hotkey=` 不能被当成 `key=`、普通英文单词里的 `sk-`/`task-`
+    /// 不能被当成密钥。
+    #[test]
+    fn redaction_keeps_false_positive_candidates() {
+        assert_eq!(
+            redact_log_line("全局 hotkey=ctrl+shift+h 注册成功"),
+            "全局 hotkey=ctrl+shift+h 注册成功",
+            "hotkey= 不是 key="
+        );
+        assert_eq!(
+            redact_log_line("task-oriented 模式正常"),
+            "task-oriented 模式正常",
+            "单词内部的 sk- 不是密钥前缀"
+        );
+        assert_eq!(
+            redact_log_line("普通日志没有敏感内容"),
+            "普通日志没有敏感内容"
+        );
+    }
+
+    /// 尾巴截断在脱敏前完成：超长行截断后仍是合法 UTF-8、且不含秘密。
+    #[test]
+    fn redaction_applies_after_tail_truncation() {
+        let dir = std::env::temp_dir().join(format!("hint-doctor-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let log = dir.join("hint.log");
+        std::fs::write(
+            &log,
+            "2026-01-01T00:00:00Z  WARN 请求 https://gw.internal.example/v1 失败 key=supersecret\n",
+        )
+        .expect("写日志");
+
+        let lines = tail_warnings(&log, 100).expect("读日志");
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("gw.internal.example"));
+        assert!(!lines[0].contains("supersecret"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

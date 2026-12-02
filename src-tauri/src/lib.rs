@@ -31,6 +31,25 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 串行化 `settings.json` 的「读-改-写」。
+///
+/// 有三条路径各自 load → 改字段 → save：
+/// - 设置页保存（`commands::save_settings`）；
+/// - 热键/托盘切换浮层可见性（`commands::persist_overlay_visible`）；
+/// - 拖动浮层后的几何防抖保存（[`schedule_overlay_bounds_save`]）。
+///
+/// 没有互斥时后写者会用自己读到的**旧快照**覆盖前者刚写入的字段。真机后果：
+/// 用户按 Ctrl+Shift+H 收起浮层（磁盘记 false），紧接着点保存设置——保存线程
+/// 在切换之前读的配置里还是 true，一落盘又把浮层弹回来；拖动位置与保存设置
+/// 并发时同理（几何被旧值覆盖）。锁只包住内存里的读改写与落盘，不含事件发送
+/// 与窗口操作（那些不碰配置文件）。
+static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// 获取 `settings.json` 的写锁（见 [`SETTINGS_WRITE_LOCK`]）。
+pub(crate) fn lock_settings_file() -> MutexGuard<'static, ()> {
+    lock(&SETTINGS_WRITE_LOCK)
+}
+
 /// 运行中的会话：命令层只读取是否存在，结束时由 `session` 模块整体取走。
 pub(crate) struct RunningSession {
     pub(crate) shared: Arc<session::SessionShared>,
@@ -52,6 +71,12 @@ pub(crate) struct AppState {
     /// 「会话复盘里一条记录都没有」——历史面试记录已经在磁盘上坏掉了，而他不知道。
     /// 内存库只在本次运行有效，重启后又是一个空库。
     pub(crate) store_degraded: bool,
+    /// 降级的具体原因（`Store::open` 的错误文本），日志就绪后写进日志。
+    ///
+    /// 必须带着原因：迁移失败与「文件被占用」是完全不同的处置方式——前者
+    /// 升级后重试即可（旧库原样保留），后者要用户关掉占用的程序。只说
+    /// 「已降级为内存库」，用户和排查者都无从判断。
+    pub(crate) store_degraded_reason: Option<String>,
     /// 启动时配置文件是否损坏过（损坏的文件已被备份成 `settings.json.bad`）。
     ///
     /// 为什么记在这里：`Settings::load` 里的 `tracing::warn!` 发生在
@@ -170,12 +195,13 @@ fn overlay_default_geometry(
     let height = (available_height / OVERLAY_HEIGHT_RATIO).max(1);
     // 水平居中：左右各留相同空白；余数为奇数时左边多 1px 也无明显偏差。
     //
-    // **x 必须乘缩放比**：`width` 是物理像素，而 `available_width - width` 是逻辑
-    // 像素减物理像素、单位不统一。高 DPI 机器（scale=1.25）上浮层会整体偏左——
-    // 日志里 `x=640`（未换算的逻辑偏移）与窗口实际 `left=512` 对不上，就是这个原因。
-    // `origin_x` 本身是显示器工作区的物理原点，不参与换算。
-    let x = origin_x + (((available_width.saturating_sub(width)) as f64) * scale).round() as i32;
-    // y 同口径：工作区原点是物理坐标，偏移量同样要换算。
+    // **x 不乘缩放比**：`width`（上面按物理像素算出）与 `available_width`
+    // （`work_area().size`）本来就是同一坐标系（物理像素），偏移量直接相减。
+    // 旧实现乘了一次 `scale`（历史遗留：几何曾按逻辑像素存储），等于二次缩放：
+    // 125% 时 x 偏到 1.25 倍、150%/200% 时浮层整体跑出屏幕右侧——首装用户
+    // 没有任何记录可回退，浮层一直不可见。
+    let x = origin_x + (available_width.saturating_sub(width) / 2) as i32;
+    // y 同理：工作区原点就是物理坐标，直接贴顶。
     let y = origin_y;
     (
         tauri::PhysicalSize::new(width, height),
@@ -546,6 +572,10 @@ fn schedule_overlay_bounds_save(app: tauri::AppHandle, state: &AppState) {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
+        // 与另外两条 settings.json 写入路径互斥（见 SETTINGS_WRITE_LOCK）：
+        // 「读磁盘 → 比几何 → 写回」必须在锁内完成，否则并发保存设置会用
+        // 旧快照把这里刚写入的几何覆盖掉。
+        let _write_guard = lock_settings_file();
         let mut settings = Settings::load(&state.settings_path);
         // 与上次相同就不写盘（避免无意义的 IO 与文件时间戳变化）。
         if settings.overlay_bounds == Some(bounds) {
@@ -569,16 +599,24 @@ impl AppState {
     fn new(data_dir: &std::path::Path) -> Result<Self, String> {
         std::fs::create_dir_all(data_dir).map_err(|error| format!("创建数据目录失败：{error}"))?;
         let db_path = data_dir.join("hint.db");
-        // 打不开就退回内存库，保证应用还能启动；同时记下「降级过」，
+        // 打不开就退回内存库，保证应用还能启动；同时记下「降级过 + 原因」，
         // 由壳层在日志就绪后告诉用户（此时日志还没初始化，这里打什么都写不出去）。
-        let (store, store_degraded) = match Store::open(&db_path) {
-            Ok(store) => (store, false),
+        //
+        // **迁移失败不等于丢库**：hint-store 的迁移按步事务化，失败会回滚到
+        // 上一个版本、旧库原样保留在磁盘上（下一次启动会重试）。这里的降级只是
+        // 让本次运行可用，绝不删除或重建磁盘上的原库。
+        let (store, store_degraded_reason) = match Store::open(&db_path) {
+            Ok(store) => (store, None),
             Err(error) => {
-                tracing::error!(%error, path = %db_path.display(), "打开会话数据库失败，改用内存库");
+                tracing::error!(
+                    %error,
+                    path = %db_path.display(),
+                    "打开会话数据库失败，本次运行改用内存库（磁盘上的原库未被修改）"
+                );
                 let fallback = Store::open_in_memory().map_err(|fallback| {
                     format!("会话数据库不可用：{error}；内存库也失败：{fallback}")
                 })?;
-                (fallback, true)
+                (fallback, Some(error.to_string()))
             }
         };
         // 保留最近 30 天的会话记录；清理失败不影响启动。
@@ -599,7 +637,8 @@ impl AppState {
             settings_path,
             log_dir: data_dir.join("logs"),
             settings_corrupted,
-            store_degraded,
+            store_degraded: store_degraded_reason.is_some(),
+            store_degraded_reason,
             close_tip_shown: AtomicBool::new(false),
             overlay_bounds_gen: Arc::new(AtomicU64::new(0)),
             store: Mutex::new(store),
@@ -875,12 +914,15 @@ pub fn run() {
                 );
             }
             // 会话数据库降级到内存库：这里才写得出日志（同上一段的时序原因）。
+            // 带上具体原因：迁移失败（旧库原样保留、下次启动重试）与文件被占用
+            // （需要关掉占用程序）的处置完全不同，只说「已降级」无从判断。
             if let Some(state) = app.try_state::<AppState>()
-                && state.store_degraded
+                && let Some(reason) = &state.store_degraded_reason
             {
                 tracing::error!(
                     path = %state.settings_path.parent().map(|dir| dir.join("hint.db").display().to_string()).unwrap_or_default(),
-                    "启动时会话数据库打不开，已降级为内存库（历史会话记录不可读，重启后清空）"
+                    %reason,
+                    "启动时会话数据库打不开，已降级为内存库（历史会话记录不可读，重启后清空；磁盘上的原库未被修改）"
                 );
             }
             Ok(())
@@ -1259,6 +1301,39 @@ mod tests {
         assert_eq!(size.height, 346);
         assert_eq!(position.x, 640);
         assert_eq!(position.y, 0);
+    }
+
+    /// 高 DPI 下 x 仍是**物理像素**、不再乘缩放比（二次缩放回归守卫）。
+    ///
+    /// 旧公式 `x = (可用宽 - 宽) * scale`：1920 宽 @125% 会得到
+    /// `(1920-640)×1.25 = 1600`，窗口右缘 1600+640=2240 直接超出 1920 的屏幕；
+    /// 150%/200% 更严重。首装（没有任何已保存几何可回退）时浮层因此完全不可见。
+    ///
+    /// 注意宽度本身仍受「逻辑最小宽度 × 缩放」约束：scale=2.0 时下限 840，
+    /// 宽度被抬到 840（不是 640），x 随之是 (1920-840)/2=540。
+    #[test]
+    fn overlay_geometry_centers_in_physical_pixels_on_high_dpi() {
+        // (缩放, 期望宽度, 期望 x)——x 都是相对工作区居中的物理像素。
+        let cases = [
+            (1.25_f64, 640_u32, 640_i32),
+            (1.5, 640, 640),
+            (2.0, 840, 540),
+        ];
+        for (scale, expected_width, expected_x) in cases {
+            let (size, position) = overlay_default_geometry((0, 0, 1920, 1040), scale);
+            assert_eq!(size.width, expected_width, "scale={scale} 时宽度");
+            assert_eq!(
+                position.x, expected_x,
+                "scale={scale} 时 x 是物理坐标，不能再乘缩放比"
+            );
+            assert!(
+                position.x + size.width as i32 <= 1920,
+                "scale={scale} 时浮层右缘不得超出工作区"
+            );
+        }
+        // 工作区原点非 0（任务栏在左侧）时，偏移仍相对工作区居中。
+        let (_, position) = overlay_default_geometry((100, 0, 1920, 1040), 1.0);
+        assert_eq!(position.x, 100 + (1920 - 640) / 2);
     }
 
     /// 竖直方向上「贴顶」用的是**工作区**原点：任务栏在顶部时原点 y 不是 0，

@@ -112,17 +112,40 @@ pub fn save_settings(
     state: State<'_, AppState>,
     mut settings: Settings,
 ) -> Result<(), String> {
-    // `overlay_visible` 由**热键/托盘单方面写入**，前端表单里没有这个字段。
+    // 三条 settings.json 写入路径互斥（见 `crate::SETTINGS_WRITE_LOCK`）：
+    // 锁包住「读磁盘 → 合并磁盘真相字段 → 校验 → 落盘」整个读改写。没有它，
+    // 保存期间按 Ctrl+Shift+H 或拖动浮层的写入会被这里的旧快照覆盖。
+    let write_guard = crate::lock_settings_file();
+    // `overlay_visible` / `overlay_bounds` 由**热键/托盘/窗口事件单方面写入**，
+    // 前端表单里没有这两个字段（或只透传启动时读到的旧值）。
     //
     // 真机验证过的后果：用户按 Ctrl+Shift+H 隐藏浮层（磁盘记 false），接着改任一
     // 设置点保存——前端载荷不含该字段 → serde 用默认值 true 填上 → 磁盘被重置成
     // true → 下次启动浮层又弹出来。1.1.51 刚修好「热键切换不持久化」，却在这里被
-    // 抵消掉。
+    // 抵消掉。`overlay_bounds` 同理：用户在设置页停留期间拖动浮层，保存会用表单里
+    // 的旧几何覆盖掉刚拖好的位置。
     //
-    // 不能让前端补上这个字段：前端读一次配置（true），用户期间按热键改成 false，
-    // 再保存会把过期的 true 写回去——那是更难查的竞争。这个字段的唯一真相是磁盘，
-    // 保存配置时原样保留。
-    settings.overlay_visible = Settings::load(&state.settings_path).overlay_visible;
+    // 不能让前端补上这些字段：前端读一次配置（true），用户期间按热键改成 false，
+    // 再保存会把过期的 true 写回去——那是更难查的竞争。这两个字段的唯一真相是
+    // 磁盘，保存配置时原样保留。
+    let previous = Settings::load(&state.settings_path);
+    settings.overlay_visible = previous.overlay_visible;
+    settings.overlay_bounds = previous.overlay_bounds;
+    // QA 库路径只允许指向应用数据目录内的文件：这个字段最终决定 `qa_library_save`
+    // 往哪儿写，不能成为「任意路径写文件」的 IPC 面。
+    //
+    // 这里**不整单拒绝**：路径不合法时保留磁盘原值并告警，避免一个历史遗留的
+    // 坏路径把用户所有无关设置的保存都卡死（真正的硬校验在 `qa_library_save`
+    // 落盘前，那里拒绝写）。
+    if !settings.qa_library_path.trim().is_empty()
+        && ensure_qa_library_path_allowed(&state, &settings.qa_library_path).is_err()
+    {
+        tracing::warn!(
+            path = %settings.qa_library_path,
+            "QA 库路径不在应用数据目录内，保存时保留磁盘原值"
+        );
+        settings.qa_library_path = previous.qa_library_path.clone();
+    }
     // 拒绝保存空的必填项：Base URL 或模型名为空时，模型调用必然失败，
     // 而把空值写进配置文件会**覆盖掉用户本来填好的值**——这是 1.0.23 之前
     // 「配置被清空」的直接后果（表单停在空值时点保存）。宁可让保存失败并
@@ -144,25 +167,22 @@ pub fn save_settings(
     // 保存配置时不会自动重建。不记录修改时间的话，界面上无从判断「档案早于
     // 资料」——用户补了新项目，答案仍基于过期档案，只会怀疑「整理没用」。
     // 只在内容真的变了时才更新，避免每次保存都刷新时间戳把「过期」掩盖掉。
-    {
-        let previous = Settings::load(&state.settings_path);
-        let now = chrono::Utc::now().timestamp_millis();
-        let changed = materials_changed_at_after(
-            previous.materials_changed_at,
-            &previous.resume,
-            &previous.projects,
-            &settings.resume,
-            &settings.projects,
-            now,
+    let now = chrono::Utc::now().timestamp_millis();
+    let changed = materials_changed_at_after(
+        previous.materials_changed_at,
+        &previous.resume,
+        &previous.projects,
+        &settings.resume,
+        &settings.projects,
+        now,
+    );
+    if changed != previous.materials_changed_at {
+        tracing::info!(
+            has_profile = settings.profile.as_ref().is_some_and(|p| !p.is_empty()),
+            "简历/项目资料已修改，标记整理档案可能过期"
         );
-        if changed != previous.materials_changed_at {
-            tracing::info!(
-                has_profile = settings.profile.as_ref().is_some_and(|p| !p.is_empty()),
-                "简历/项目资料已修改，标记整理档案可能过期"
-            );
-        }
-        settings.materials_changed_at = changed;
     }
+    settings.materials_changed_at = changed;
     settings.save(&state.settings_path).map_err(|error| {
         tracing::error!(
             %error,
@@ -178,6 +198,8 @@ pub fn save_settings(
             state.settings_path.display()
         )
     })?;
+    // 落盘完成，后面的实时下发（事件 / 窗口操作）不再需要写锁。
+    drop(write_guard);
     // 只记与排障相关、且不含隐私的字段：协议/是否填了 Base URL 与模型名，
     // 不记录内容本身（自建网关域名、模型名都可能是内部信息）。
     tracing::info!(
@@ -254,6 +276,94 @@ fn resolve_api_key(
     }
 }
 
+/// 表单里的 Key 输入是否真的提供了值（决定是否允许使用表单配置）。
+fn key_provided(api_key: Option<&str>) -> bool {
+    api_key.map(str::trim).is_some_and(|key| !key.is_empty())
+}
+
+/// 两个 Base URL 是否指向同一端点（忽略首尾空白与末尾 `/`）。
+fn same_endpoint(a: &str, b: &str) -> bool {
+    a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/')
+}
+
+/// 「回落 Key」的重定向防线。
+///
+/// `api_key` 为空时 [`resolve_api_key`] 会从 Windows 凭据管理器取出**已保存**的
+/// Key。若此时允许表单里的协议 / Base URL 与磁盘配置不同，等于把本机保存的密钥
+/// 发往任意地址——一个被注入的 webview 只需调一次 `test_llm` / `fetch_models`
+/// 就能把 Key 外带到攻击者服务器。
+///
+/// 用户显式粘贴了 Key（`key_from_form = true`）时不受限：那本来就是他自己
+/// 当场提供的凭据，测任意端点不泄露任何已保存的秘密。
+fn ensure_key_not_redirected(
+    disk: &Settings,
+    form: &Settings,
+    key_from_form: bool,
+) -> Result<(), String> {
+    if key_from_form {
+        return Ok(());
+    }
+    if form.provider.as_str() == disk.provider.as_str()
+        && same_endpoint(&form.base_url, &disk.base_url)
+    {
+        return Ok(());
+    }
+    Err(
+        "当前 API Key 来自本机已保存的凭据，但表单里的接口协议 / 地址与已保存配置不一致，\
+         已拒绝发送（防止把已保存的 Key 发往其它地址）。\
+         请先点「保存全部配置」，或直接在此粘贴 API Key 后再试。"
+            .to_string(),
+    )
+}
+
+/// 应用数据目录（`settings.json` 所在目录）。
+fn app_data_dir(state: &AppState) -> Result<&std::path::Path, String> {
+    state
+        .settings_path
+        .parent()
+        .ok_or_else(|| "无法定位应用数据目录".to_string())
+}
+
+/// 目标路径必须位于 `dir` 内（按 canonicalize 解析 `..` 与符号链接后比较）。
+///
+/// 目标文件或其父目录可能尚未创建（首次保存 QA 库），所以对「父目录」取
+/// **最近的已存在祖先**再 canonicalize——单纯字符串前缀挡不住
+/// `data/../../Windows/...` 这类路径，而要求父目录必须已存在又会误拒合法路径。
+fn ensure_within_dir(dir: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    let dir = dir
+        .canonicalize()
+        .map_err(|error| format!("无法解析应用数据目录：{error}"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "目标路径没有父目录".to_string())?;
+    let Some(resolved_parent) = canonicalize_existing_ancestor(parent) else {
+        return Err(format!("无法解析目标目录：{}", path.display()));
+    };
+    if resolved_parent.starts_with(&dir) {
+        Ok(())
+    } else {
+        Err(format!("目标目录不在应用数据目录内：{}", path.display()))
+    }
+}
+
+/// QA 库路径校验：空串（未配置）放行；非空必须位于应用数据目录内。
+///
+/// 这个字段决定 `qa_library_save` 往哪儿写文件，属于「任意文件写」的 IPC 面，
+/// 只能在应用数据目录里。
+fn ensure_qa_library_path_allowed(state: &AppState, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let dir = app_data_dir(state)?;
+    ensure_within_dir(dir, std::path::Path::new(trimmed)).map_err(|_| {
+        format!(
+            "面试题库库文件只能保存在应用数据目录内（当前：{trimmed}）。\
+             请清空该路径，或在「面试题库」里重新导入以使用默认位置。"
+        )
+    })
+}
+
 #[tauri::command]
 pub async fn test_llm(
     state: State<'_, AppState>,
@@ -263,8 +373,14 @@ pub async fn test_llm(
 ) -> Result<llm::ChatResponse, String> {
     // 设置页未保存时可以用当前表单直接测试；不传则沿用已保存配置。
     let settings = settings.unwrap_or_else(|| Settings::load(&state.settings_path));
-    let provider = settings.provider.as_str().to_string();
     // 表单里刚输入、还没点「保存全部配置」的 Key 也能直接用于测试。
+    // 但 Key 从凭据管理器回落时，表单端点必须与磁盘配置一致（防 Key 外带）。
+    ensure_key_not_redirected(
+        &Settings::load(&state.settings_path),
+        &settings,
+        key_provided(api_key.as_deref()),
+    )?;
+    let provider = settings.provider.as_str().to_string();
     let key = resolve_api_key(
         api_key,
         &provider,
@@ -397,9 +513,45 @@ pub async fn check_update_now(
     }
 }
 
+/// 更新安装包的允许来源：本项目的 GitHub Releases 资产及其 CDN 跳转目标。
+const UPDATE_ALLOWED_URL_PREFIXES: [&str; 2] = [
+    "https://github.com/ojbkxc/hint/releases/download/",
+    "https://objects.githubusercontent.com/",
+];
+
+/// 安装包大小上限。正常安装包约 8–10 MB，150 MB 给未来增长留足余量；
+/// 超过说明下载源被换成了大文件（磁盘填满攻击）或下载链路异常。
+const UPDATE_MAX_BYTES: u64 = 150 * 1024 * 1024;
+
+/// `installer_url` 是否来自允许的更新源。
+///
+/// `UpdateInfo` 是前端回传的（`check_update` → 界面 → `download_update`），
+/// 等于把「下载什么」交给了 webview 一侧。白名单把可下载范围钉死在本项目的
+/// GitHub Releases 上：即使 webview 被注入，也只能下载真安装包。
+///
+/// 注：**重定向目标**（github.com → objects.githubusercontent.com）由
+/// `hint_core::download_installer` 内部的逐跳重定向策略校验（只放行 GitHub
+/// 更新链路主机，且限制跳数）；壳层这里只校验初始 URL。
+fn is_allowed_installer_url(url: &str) -> bool {
+    let url = url.trim();
+    UPDATE_ALLOWED_URL_PREFIXES
+        .iter()
+        .any(|prefix| url.starts_with(prefix))
+}
+
 /// 下载安装包到本地，返回落盘路径。配合 check_update 使用。
 #[tauri::command]
 pub async fn download_update(info: hint_core::UpdateInfo) -> Result<String, String> {
+    if !is_allowed_installer_url(&info.installer_url) {
+        tracing::error!(
+            url = %info.installer_url,
+            "拒绝下载：安装包地址不在允许的更新源内"
+        );
+        return Err(format!(
+            "更新安装包地址不在允许的更新源内，已拒绝下载：{}",
+            info.installer_url.trim()
+        ));
+    }
     let dir = std::env::temp_dir().join("hint-update");
     // 下载前先清掉上一次留下的安装包。判据在 `hint_core::update::prune_stale_installers`
     // （那边有单测）：只删文件、不递归、目录不存在也不报错。
@@ -409,19 +561,66 @@ pub async fn download_update(info: hint_core::UpdateInfo) -> Result<String, Stri
     let safe_name = hint_core::update::installer_dest_name(&info.installer_name)?;
     let dest = dir.join(safe_name);
     let bytes = hint_core::download_installer(&info, &dest, None).await?;
+    // 大小上限在下载**之后**兜底（下载器内部没有逐块上限，先写后删只能防止
+    // 超大文件被安装，防不了下载期间的磁盘占用——那条要改 hint-core，已上报）。
+    if bytes > UPDATE_MAX_BYTES {
+        let _ = std::fs::remove_file(&dest);
+        tracing::error!(
+            bytes,
+            limit = UPDATE_MAX_BYTES,
+            "安装包超出大小上限，已删除并拒绝安装"
+        );
+        return Err(format!(
+            "安装包大小 {} MB 超出上限（{} MB），已删除并拒绝安装",
+            bytes / 1024 / 1024,
+            UPDATE_MAX_BYTES / 1024 / 1024
+        ));
+    }
     tracing::info!(path = %dest.display(), bytes, "更新安装包已下载");
     Ok(dest.to_string_lossy().to_string())
+}
+
+/// 安装包路径必须 canonicalize 后位于 `update_dir` 内，且文件名为 `*_x64-setup.exe`。
+///
+/// canonicalize 会解析 `..` 与符号链接：一个指向 `C:\Windows\System32\cmd.exe`
+/// 的链接放在 update 目录里也能被识破。
+fn is_allowed_installer_path(installer: &std::path::Path, update_dir: &std::path::Path) -> bool {
+    let (Ok(dir), Ok(file)) = (update_dir.canonicalize(), installer.canonicalize()) else {
+        return false;
+    };
+    if !file.starts_with(&dir) {
+        return false;
+    }
+    const SUFFIX: &str = "_x64-setup.exe";
+    file.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(SUFFIX) && lower.len() > SUFFIX.len()
+        })
 }
 
 /// 静默安装刚下载的安装包，然后退出当前进程。
 ///
 /// NSIS 的 /S 是静默模式。启动安装器后**立即退出自己**：安装程序需要替换正在
 /// 运行的可执行文件，本进程不退出的话文件被占用、安装会失败或要求重启。
+///
+/// **只执行我们自己下载的安装包**：`path` 由前端传入，不设限就等于「任意 exe
+/// 静默执行」的 IPC 面。限定在 `%TEMP%\hint-update` 下且文件名为
+/// `*_x64-setup.exe`（与 `download_update` 的落点一致）。
 #[tauri::command]
 pub fn install_update(app: AppHandle, path: String) -> Result<(), String> {
     let installer = std::path::PathBuf::from(&path);
     if !installer.is_file() {
         return Err(format!("安装包不存在：{path}"));
+    }
+    let update_dir = std::env::temp_dir().join("hint-update");
+    if !is_allowed_installer_path(&installer, &update_dir) {
+        tracing::error!(path = %installer.display(), "拒绝执行：安装包不在更新目录或文件名不符");
+        return Err(format!(
+            "拒绝执行：安装包必须位于 {} 下且文件名为 *_x64-setup.exe（收到：{path}）",
+            update_dir.display()
+        ));
     }
     std::process::Command::new(&installer)
         .arg("/S")
@@ -536,6 +735,13 @@ pub async fn organize_profile(
         return Err("请先选择至少一份资料文档。".to_string());
     }
     let settings = settings.unwrap_or_else(|| Settings::load(&state.settings_path));
+    // 与 test_llm 同一条防线：Key 从凭据管理器回落时，整理用的端点必须是
+    // 已保存的那个，否则已保存的 Key 会被发往表单里任意填写的地址。
+    ensure_key_not_redirected(
+        &Settings::load(&state.settings_path),
+        &settings,
+        key_provided(api_key.as_deref()),
+    )?;
     let provider = settings.provider.as_str().to_string();
     let key = resolve_api_key(
         api_key,
@@ -721,6 +927,16 @@ pub fn qa_library_save(
             .map(|dir| dir.join("qa_index.json"))
             .unwrap_or_else(|| state.settings_path.with_extension("qa_index.json"))
     };
+    // 写入路径必须在应用数据目录内：配置里的 `qaLibraryPath` 是持久化字段，
+    // 若允许任意路径，这个 IPC 就成了「往任意位置写 JSON 文件」的落点。
+    // save_settings 侧也校验，这里是真正落盘前的最后一道。
+    ensure_within_dir(app_data_dir(&state)?, &path).map_err(|_| {
+        format!(
+            "QA 库文件只能写入应用数据目录内，已拒绝写入：{}。\
+             请在「面试题库」里重新导入以使用默认位置。",
+            path.display()
+        )
+    })?;
     let source = std::path::PathBuf::from(source_path.trim());
     let built_at = chrono::Utc::now().timestamp_millis();
     hint_core::qa_index::save_qa_index(&library, &path, Some(&source), built_at).map_err(
@@ -738,12 +954,16 @@ pub fn qa_library_save(
     );
 
     // 回写路径进配置：只改这一个字段，其余字段从磁盘原样带上（与 save_settings
-    // 的「磁盘为真相」思路一致，不碰用户填的其他设置）。
-    let mut settings = settings;
-    settings.qa_library_path = path.to_string_lossy().to_string();
-    settings
-        .save(&state.settings_path)
-        .map_err(|error| format!("QA 库文件已写入，但把路径回写进配置失败：{error}"))?;
+    // 的「磁盘为真相」思路一致，不碰用户填的其他设置）。与其他 settings.json
+    // 写入路径互斥（见 crate::SETTINGS_WRITE_LOCK）：锁内重新读磁盘，避免用
+    // 前面读到的旧快照覆盖并发写入的字段。
+    {
+        let _write_guard = crate::lock_settings_file();
+        let mut disk = Settings::load(&state.settings_path);
+        disk.qa_library_path = path.to_string_lossy().to_string();
+        disk.save(&state.settings_path)
+            .map_err(|error| format!("QA 库文件已写入，但把路径回写进配置失败：{error}"))?;
+    }
 
     let summary = hint_core::qa_index::qa_library_summary(&library, &source_path);
     Ok(hint_core::qa_index::QaLibrarySaved {
@@ -802,6 +1022,13 @@ pub async fn fetch_models(
     api_key: Option<String>,
 ) -> Result<Vec<String>, String> {
     let settings = settings.unwrap_or_else(|| Settings::load(&state.settings_path));
+    // 与 test_llm 同一条防线：Key 从凭据管理器回落时，拉模型列表的端点必须
+    // 是已保存的那个，否则已保存的 Key 会被发往表单里任意填写的地址。
+    ensure_key_not_redirected(
+        &Settings::load(&state.settings_path),
+        &settings,
+        key_provided(api_key.as_deref()),
+    )?;
     let provider = settings.provider.as_str().to_string();
     let key = resolve_api_key(
         api_key,
@@ -967,6 +1194,36 @@ pub fn session_detail(state: State<'_, AppState>, id: String) -> Result<Value, S
         "answers": answers,
     }))
 }
+/// 取路径自身或最近的已存在祖先的 canonicalize 结果。
+///
+/// 导出目标文件/目录通常还没创建，不能直接 canonicalize 目标本身；
+/// 找到最近的存在祖先即可判断它落在哪个系统目录下。
+fn canonicalize_existing_ancestor(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut current = path;
+    loop {
+        if let Ok(canonical) = current.canonicalize() {
+            return Some(canonical);
+        }
+        current = current.parent()?;
+    }
+}
+
+/// 导出目标是否落在系统目录（%WINDIR% / Program Files / Program Files (x86) / ProgramData）。
+///
+/// 导出路径由前端传入（用户在保存对话框里选）。正常用户不会选系统目录，而一旦
+/// webview 被注入，这个 IPC 就成了「往 Program Files / Windows 写任意文件」的
+/// 落点——安装目录里的可执行文件/配置正是提权与持久化的目标。
+fn is_system_dir_target(path: &std::path::Path) -> bool {
+    let Some(target) = canonicalize_existing_ancestor(path) else {
+        return false;
+    };
+    ["WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"]
+        .iter()
+        .filter_map(|key| std::env::var_os(key))
+        .filter_map(|root| std::path::PathBuf::from(root).canonicalize().ok())
+        .any(|root| target.starts_with(root))
+}
+
 /// 导出会话到指定路径（用户通过保存对话框选的）。
 ///
 /// **为什么不走浏览器的 Blob 下载**：真机验证过，WebView2 里 `a.download` 触发的
@@ -980,6 +1237,13 @@ pub fn export_session_file(
     path: String,
 ) -> Result<(), String> {
     let session_id = parse_id(&id)?;
+    // 系统目录拒绝：见 is_system_dir_target 的说明（任意文件写 IPC 面）。
+    let target = std::path::PathBuf::from(&path);
+    if is_system_dir_target(&target) {
+        return Err(format!(
+            "拒绝导出到系统目录：{path}。请选择「文档」或「下载」等用户目录。"
+        ));
+    }
     let markdown = {
         let store = lock(&state.store);
         store
@@ -990,7 +1254,6 @@ pub fn export_session_file(
         return Err("导出失败：内容为空".to_string());
     }
     // 原子写：先写 `.tmp` 再 rename，避免中途失败留下半截文件。
-    let target = std::path::PathBuf::from(&path);
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("创建目录失败：{error}"))?;
     }
@@ -1029,10 +1292,18 @@ pub fn export_session_file(
 ///
 /// 文件名用 `{id}-{备注或时间}.md`：备注优先（用户自己起的名字最有辨识度），
 /// 没有备注就用开始时间；两者都转义掉 Windows 非法字符。
-#[tauri::command(async)]
-pub fn export_all_sessions(state: State<'_, AppState>, dir: String) -> Result<String, String> {
+#[tauri::command]
+pub async fn export_all_sessions(
+    state: State<'_, AppState>,
+    dir: String,
+) -> Result<String, String> {
     let target_dir = std::path::PathBuf::from(&dir);
-    std::fs::create_dir_all(&target_dir).map_err(|error| format!("创建目录失败：{error}"))?;
+    // 系统目录拒绝：见 is_system_dir_target 的说明（任意文件写 IPC 面）。
+    if is_system_dir_target(&target_dir) {
+        return Err(format!(
+            "拒绝导出到系统目录：{dir}。请选择「文档」或「下载」等用户目录。"
+        ));
+    }
 
     // 先把要导出的 (id, 文件名, markdown) 全取出来，再统一写盘：
     // 锁只持有到取数据为止，不在持锁期间做文件 IO。
@@ -1067,6 +1338,22 @@ pub fn export_all_sessions(state: State<'_, AppState>, dir: String) -> Result<St
         items
     };
 
+    // 写盘是阻塞 IO（几十条会话 × 每条几十 KB，慢盘上可达数百毫秒到数秒）：
+    // 整批放到阻塞线程池，不占异步运行时线程。
+    tauri::async_runtime::spawn_blocking(move || write_export_files(&target_dir, items))
+        .await
+        .map_err(|error| format!("导出任务失败：{error}"))?
+}
+
+/// 把快照好的会话逐条写成 `.md`；返回给用户看的汇总文案。
+///
+/// 与命令层分开是为了让「读库（持锁）」与「写盘（阻塞 IO）」两段互不纠缠：
+/// 调用方在锁外、阻塞线程池里执行本函数。
+fn write_export_files(
+    target_dir: &std::path::Path,
+    items: Vec<(i64, String, String)>,
+) -> Result<String, String> {
+    std::fs::create_dir_all(target_dir).map_err(|error| format!("创建目录失败：{error}"))?;
     let total = items.len();
     let mut written = 0usize;
     let mut skipped = 0usize;
@@ -1351,15 +1638,20 @@ pub(crate) fn persist_overlay_visible(app: &AppHandle, visible: bool) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let mut settings = Settings::load(&state.settings_path);
-    // 与上次相同就不写盘，避免每次切换都碰文件时间戳。
-    if settings.overlay_visible == visible {
-        return;
-    }
-    settings.overlay_visible = visible;
-    if let Err(error) = settings.save(&state.settings_path) {
-        // 落盘失败不该让「显示/隐藏」本身失败——用户按了就要生效。
-        tracing::warn!(%error, visible, "保存浮层显示状态失败");
+    // 与设置保存、几何保存互斥（见 crate::SETTINGS_WRITE_LOCK）：锁内完成
+    // 「读磁盘 → 比较 → 写回」，避免与并发的 save_settings 互相覆盖。
+    {
+        let _write_guard = crate::lock_settings_file();
+        let mut settings = Settings::load(&state.settings_path);
+        // 与上次相同就不写盘，避免每次切换都碰文件时间戳。
+        if settings.overlay_visible == visible {
+            return;
+        }
+        settings.overlay_visible = visible;
+        if let Err(error) = settings.save(&state.settings_path) {
+            // 落盘失败不该让「显示/隐藏」本身失败——用户按了就要生效。
+            tracing::warn!(%error, visible, "保存浮层显示状态失败");
+        }
     }
     // 通知界面：托盘与 Ctrl+Shift+H 两条入口不经过前端，不发事件的话
     // 按钮文案会停在旧状态（实测过：浮层已隐藏、按钮还写「隐藏浮层」）。
@@ -2274,6 +2566,116 @@ mod tests {
             materials_changed_at_after(PREV, "旧简历", "旧项目", "", "", NOW),
             NOW
         );
+    }
+
+    /// 回落 Key 的端点一致性：只有「Key 不是表单提供的」才要求表单端点
+    /// 与磁盘一致；用户自己粘贴 Key 时测任意端点不泄露已保存的秘密。
+    #[test]
+    fn fallback_key_must_stay_on_the_saved_endpoint() {
+        let mut disk = Settings::default();
+        disk.base_url = "https://api.example.com/v1/".to_string();
+        let mut same = disk.clone();
+        same.base_url = "  https://api.example.com/v1  ".to_string();
+
+        // 表单与磁盘一致（忽略空白/末尾斜杠）→ 放行
+        assert!(ensure_key_not_redirected(&disk, &same, false).is_ok());
+
+        // 表单换了地址且 Key 从凭据管理器回落 → 拒绝
+        let mut redirected = disk.clone();
+        redirected.base_url = "https://evil.example.net/v1".to_string();
+        assert!(
+            ensure_key_not_redirected(&disk, &redirected, false).is_err(),
+            "已保存的 Key 不能被发往表单里改过的地址"
+        );
+
+        // 表单换了协议（provider）→ 同样拒绝（Key 属于哪个协议必须与磁盘一致）
+        let mut other_provider = disk.clone();
+        other_provider.provider = hint_core::settings::ProviderKind::Anthropic;
+        assert!(ensure_key_not_redirected(&disk, &other_provider, false).is_err());
+
+        // 用户显式粘贴了 Key → 不受端点限制（凭据是他当场提供的）
+        assert!(ensure_key_not_redirected(&disk, &redirected, true).is_ok());
+
+        // key_provided 的判定：空白串等于没提供
+        assert!(!key_provided(None));
+        assert!(!key_provided(Some("   ")));
+        assert!(key_provided(Some(" sk-test ")));
+    }
+
+    /// 更新安装包的下载来源白名单：只认本项目的 GitHub Releases 与其 CDN。
+    #[test]
+    fn installer_url_allowlist_is_exact() {
+        assert!(is_allowed_installer_url(
+            "https://github.com/ojbkxc/hint/releases/download/v1.2.0/hint_1.2.0_x64-setup.exe"
+        ));
+        assert!(is_allowed_installer_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/x"
+        ));
+        for bad in [
+            "https://evil.example.com/hint_1.2.0_x64-setup.exe",
+            // 前缀相似但不是同一仓库/路径
+            "https://github.com/other/repo/releases/download/v1/hint_x64-setup.exe",
+            "https://github.com/ojbkxc/hint/releases/tag/v1.2.0",
+            // 协议必须是 https
+            "http://github.com/ojbkxc/hint/releases/download/v1/hint_x64-setup.exe",
+            "file:///C:/Windows/System32/cmd.exe",
+            "",
+        ] {
+            assert!(!is_allowed_installer_url(bad), "必须拒绝：{bad}");
+        }
+    }
+
+    /// 安装包执行路径：必须在 `%TEMP%\hint-update` 内且文件名为 `*_x64-setup.exe`。
+    #[test]
+    fn installer_path_is_confined_to_update_dir() {
+        let dir = std::env::temp_dir().join(format!("hint-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建更新目录");
+
+        let good = dir.join("hint_1.2.0_x64-setup.exe");
+        std::fs::write(&good, b"x").expect("写安装包");
+        assert!(is_allowed_installer_path(&good, &dir));
+
+        let wrong_name = dir.join("evil.exe");
+        std::fs::write(&wrong_name, b"x").expect("写文件");
+        assert!(
+            !is_allowed_installer_path(&wrong_name, &dir),
+            "文件名不符合 *_x64-setup.exe 时必须拒绝"
+        );
+
+        let outside = std::env::temp_dir().join(format!("hint-evil-{}.exe", std::process::id()));
+        std::fs::write(&outside, b"x").expect("写文件");
+        assert!(
+            !is_allowed_installer_path(&outside, &dir),
+            "更新目录之外的文件必须拒绝"
+        );
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 系统目录判定：Windows 目录下拒绝、普通用户目录放行。
+    #[test]
+    fn system_dir_target_rejects_windows_and_program_files() {
+        let temp_target = std::env::temp_dir().join("hint-export-ok.md");
+        assert!(
+            !is_system_dir_target(&temp_target),
+            "临时目录不该被判成系统目录"
+        );
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            let target = std::path::PathBuf::from(windir).join("hint-export.md");
+            assert!(
+                is_system_dir_target(&target),
+                "Windows 目录下必须拒绝：{}",
+                target.display()
+            );
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            let target = std::path::PathBuf::from(program_files)
+                .join("hint")
+                .join("evil.md");
+            assert!(is_system_dir_target(&target), "Program Files 下必须拒绝");
+        }
     }
 
     /// 事件 payload 的字段名与语义是前后端契约：改名或改语义会让截图答案在
