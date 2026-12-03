@@ -204,6 +204,11 @@ export function useOverlayEvents() {
             },
           };
         }
+        // 已结束且带错误的轮次收到迟到增量：直接丢弃，别把失败提示抹掉、
+        // 更别从空串重新拼正文（那会把一条错误条变成一段残缺答案）。
+        if (current.answer.done && current.answer.error !== "") {
+          return current;
+        }
         // 普通增量：清掉上一轮残留的 done/error，继续追加文本。
         const reset = current.answer.done || !current.answer.streaming;
         const base = reset ? "" : current.answer.text;

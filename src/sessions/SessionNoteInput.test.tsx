@@ -34,6 +34,7 @@ function renderWithNote(note: string, onRename = vi.fn(async () => {})) {
       searching={false}
       searchError=""
       isSearching={false}
+      matchedNotLoaded={0}
       limited={false}
       loading={false}
       error=""

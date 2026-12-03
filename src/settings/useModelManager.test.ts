@@ -454,11 +454,17 @@ describe("useModelManager —— 并发保护与清理", () => {
       expect(result.current.view.phase).toBe("unprepared");
     });
 
-    // 第一次结束后又能正常刷新
+    // 在途期间的第二次 refresh 不并发打请求，而是等第一次结束后**尾随补跑一次**：
+    // 否则下载/取消结束后触发的刷新会被直接丢弃，视图停在旧 phase。
+    await waitFor(() => {
+      expect(calls).toBe(2);
+    });
+
+    // 之后手动再刷新仍然正常（不复用任何「已结束」状态）。
     await act(async () => {
       await result.current.refresh();
     });
-    expect(calls).toBe(2);
+    expect(calls).toBe(3);
   });
 
   it("卸载后不再把状态写回（进度事件也不会泄漏）", async () => {

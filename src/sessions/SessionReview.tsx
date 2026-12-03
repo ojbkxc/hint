@@ -14,6 +14,8 @@ type Props = {
   searchError: string;
   /** 是否处于搜索状态：区分「没搜」与「搜了没结果」。 */
   isSearching: boolean;
+  /** 搜索命中的、但落在未加载的更早会话里的条数（避免误报「没有匹配」）。 */
+  matchedNotLoaded: number;
   /** 是否因为条数上限被截断。 */
   limited: boolean;
   loading: boolean;
@@ -49,6 +51,7 @@ export default function SessionReview(props: Props) {
     searching,
     searchError,
     isSearching,
+    matchedNotLoaded,
     limited,
     loading,
     error,
@@ -128,7 +131,9 @@ export default function SessionReview(props: Props) {
             <span className="session-search-state">
               {sessions.length > 0
                 ? `匹配 ${sessions.length} 条`
-                : "没有匹配的会话"}
+                : matchedNotLoaded > 0
+                  ? `另有 ${matchedNotLoaded} 条命中在更早的会话里（列表只加载最近若干条，可「导出全部」查看）`
+                  : "没有匹配的会话"}
             </span>
           )}
         </div>

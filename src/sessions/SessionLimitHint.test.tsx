@@ -24,6 +24,7 @@ function renderList(props: { limited: boolean; totalCount: number; count: number
       searching={false}
       searchError=""
       isSearching={false}
+      matchedNotLoaded={0}
       limited={props.limited}
       loading={false}
       error=""

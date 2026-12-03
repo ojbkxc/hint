@@ -921,6 +921,7 @@ export default function Dashboard() {
           searching={sessions.searching}
           searchError={sessions.searchError}
           isSearching={sessions.isSearching}
+          matchedNotLoaded={sessions.matchedNotLoaded}
           limited={sessions.limited}
           loading={sessions.loading}
           error={sessions.error}

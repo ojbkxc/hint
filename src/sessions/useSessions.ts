@@ -202,7 +202,9 @@ export function useSessions(enabled: boolean) {
   }, [selectedId, sessions, refresh]);
 
   const removeAll = useCallback(async () => {
-    const count = sessions.length;
+    // 用 total 而不是 sessions.length：列表最多加载 200 条，超过时确认框若显示
+    // sessions.length 会少于实际删除量（delete_all_sessions 删的是全部）。
+    const count = total > 0 ? total : sessions.length;
     if (count === 0) return;
     const first = window.confirm(
       `确定清空全部 ${count} 条会话记录吗？\n所有转录与问答都会被永久删除，无法恢复。`,
@@ -222,7 +224,7 @@ export function useSessions(enabled: boolean) {
     setDetail(null);
     setSelectedId("");
     await refresh();
-  }, [sessions, refresh]);
+  }, [total, sessions, refresh]);
 
   /** 空会话条数：界面据此决定要不要显示「清理空会话」按钮。 */
   const [emptyCount, setEmptyCount] = useState(0);
@@ -321,6 +323,19 @@ export function useSessions(enabled: boolean) {
       ? sessions
       : sessions.filter((session) => matchedIds.includes(session.id));
 
+  /**
+   * 搜索命中了、但命中项落在「未加载的更早会话」里的条数。
+   *
+   * 列表最多加载 200 条，而 `search_sessions` 在全部会话里搜。命中若落在更早
+   * 未加载的会话上，会被上面的 `filter` 全部滤掉，界面显示「没有匹配」——
+   * 但实际是有的。这里单独算出来，界面据此提示「另有 N 条命中在更早的会话里，
+   * 可导出全部查看」，而不是谎报「没有匹配」。
+   */
+  const matchedNotLoaded =
+    matchedIds === null
+      ? 0
+      : matchedIds.filter((id) => !sessions.some((session) => session.id === id)).length;
+
   return {
     sessions: visibleSessions,
     /** 会话总数（不受搜索影响），用于「共 N 条」这类文案。 */
@@ -332,6 +347,8 @@ export function useSessions(enabled: boolean) {
     searchError,
     /** 是否处于搜索状态（区分「没搜」与「搜了没结果」）。 */
     isSearching: matchedIds !== null,
+    /** 搜索命中的、但落在未加载的更早会话里的条数（界面据此避免误报「没有匹配」）。 */
+    matchedNotLoaded,
     /** 是否因为条数上限被截断（界面据此提示「只显示最近 200 条」）。 */
     limited,
     loading,

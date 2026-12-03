@@ -490,6 +490,30 @@ describe("useSessions —— 删除全部", () => {
     expect(result.current.sessions).toEqual([]);
   });
 
+  it("会话总数超过已加载条数时，确认框用总数而非已加载数", async () => {
+    // 模拟列表被截断：只加载 2 条，但 total=250（后端返回 {sessions,total,limited}）。
+    backend.state.handler = (command) => {
+      if (command === "list_sessions") {
+        return Promise.resolve({
+          sessions: sessionsPayload(["1", "2"]),
+          total: 250,
+          limited: true,
+        });
+      }
+      return Promise.resolve(null);
+    };
+    const { result } = renderHook(() => useSessions(false));
+    await act(async () => {
+      await result.current.refresh();
+    });
+    await act(async () => {
+      await result.current.removeAll();
+    });
+    // 确认框必须说 250 条，而不是已加载的 2 条——delete_all_sessions 删的是全部。
+    expect(String(confirmMock.mock.calls[0][0])).toContain("全部 250 条");
+    expect(result.current.notice).toBe("全部 250 条会话记录已清空");
+  });
+
   it("第二次确认取消时不发删除命令", async () => {
     confirmMock.mockReturnValueOnce(true).mockReturnValueOnce(false);
     backend.state.handler = () =>

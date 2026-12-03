@@ -48,6 +48,7 @@ function renderReview(props: Props = {}) {
       searching={false}
       searchError=""
       isSearching={false}
+      matchedNotLoaded={0}
       limited={false}
       loading={false}
       error=""

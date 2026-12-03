@@ -119,6 +119,20 @@ describe("useOverlayEvents —— 流式中清空后增量不上屏（1.0.9 修�
     expect(result.current.answer.muted).toBe(true);
   });
 
+  it("失败收尾后收到迟到增量：保留错误条，不把残缺正文拼回来", async () => {
+    const { result } = await mount();
+    startAnswer("前半段", "问题");
+    emit(HINT_EVENTS.answerDone, { error: "生成中断", retryable: true });
+    expect(result.current.answer.done).toBe(true);
+    expect(result.current.answer.error).toBe("生成中断");
+
+    // 网络乱序导致的迟到增量：不得清掉错误、不得重置正文。
+    emit(HINT_EVENTS.answerDelta, { text: "迟到片段" });
+    expect(result.current.answer.error).toBe("生成中断");
+    expect(result.current.answer.text).toBe("前半段");
+    expect(result.current.answer.done).toBe(true);
+  });
+
   it("流式结束后再清空不会置 muted（下一轮 reset 才重新上屏）", async () => {
     const { result } = await mount();
     startAnswer("已完成的", "问题");

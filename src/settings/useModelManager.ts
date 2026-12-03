@@ -21,6 +21,8 @@ export function useModelManager() {
   const [notice, setNotice] = useState("");
   const disposed = useRef(false);
   const fetching = useRef(false);
+  /** 刷新进行中又收到刷新请求：等当前这次结束后再补跑一次（尾随刷新）。 */
+  const refreshQueued = useRef(false);
   /** 「取消后延迟回读」的定时器；卸载时必须清掉，否则会在组件外触发一次刷新。 */
   const refreshTimer = useRef<number | null>(null);
 
@@ -34,7 +36,12 @@ export function useModelManager() {
   }, []);
 
   const refresh = useCallback(async () => {
-    if (fetching.current) return;
+    // 已有一次刷新在途：不并发打第二个请求，但记下「结束后再补一次」——
+    // 否则下载/取消结束后触发的刷新会被直接丢弃，视图停在旧 phase。
+    if (fetching.current) {
+      refreshQueued.current = true;
+      return;
+    }
     fetching.current = true;
     const result = await safeInvoke<unknown>("model_status");
     fetching.current = false;
@@ -45,9 +52,14 @@ export function useModelManager() {
           ? current
           : { ...current, phase: "error", error: `读取模型状态失败：${result.error}` },
       );
-      return;
+    } else {
+      setView(normalizeModelStatus(result.data));
     }
-    setView(normalizeModelStatus(result.data));
+    // 尾随刷新：进行期间被丢弃的请求，在这里补跑一次（拿到最新状态）。
+    if (refreshQueued.current) {
+      refreshQueued.current = false;
+      void refresh();
+    }
   }, []);
 
   useEffect(() => {
