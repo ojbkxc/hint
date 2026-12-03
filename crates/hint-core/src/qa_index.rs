@@ -216,13 +216,32 @@ impl QaLibrary {
     }
 
     /// 常驻段正文（头部整理原则 + 检查清单），供装配时固定注入。
+    ///
+    /// **有字符预算上限**：文档若没有「一、…」章节行，整个文件会被当作一个
+    /// Header 块（见 `parse_qa_document` 的 `header_end`），无预算时每轮提问都
+    /// 把整份文档注入 system prompt，token 爆炸。这里按 [`QA_ALWAYS_CHAR_BUDGET`]
+    /// 截断：常驻段是「附加参考」，不值得为它挤占简历/项目/命中的预算。
     pub fn always_text(&self) -> String {
-        self.chunks
-            .iter()
-            .filter(|c| c.is_always_included())
-            .map(|c| c.answer_text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut out = String::new();
+        let mut used = 0usize;
+        for chunk in self.chunks.iter().filter(|c| c.is_always_included()) {
+            let cost = if out.is_empty() {
+                chunk.answer_text.chars().count()
+            } else {
+                // 换行符 + 正文
+                1 + chunk.answer_text.chars().count()
+            };
+            if used + cost > QA_ALWAYS_CHAR_BUDGET {
+                // 装不下就停：常驻段按原顺序取前若干块，不做半截句子。
+                break;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&chunk.answer_text);
+            used += cost;
+        }
+        out
     }
 }
 
@@ -292,6 +311,12 @@ pub const DEFAULT_QA_TOP_K: usize = 5;
 
 /// 默认 QA 检索段字符预算（报告口径 900-1100，取 1000）。
 pub const QA_MATCHED_CHAR_BUDGET: usize = 1_000;
+
+/// 常驻段（头部整理原则 + 检查清单）字符预算。
+///
+/// 常驻段每轮提问都注入，且对回答的帮助远小于简历/项目/命中问答。文档没有
+/// 章节行时整篇会落成一个 Header 块，无上限就会把整份文档灌进每轮提示词。
+pub const QA_ALWAYS_CHAR_BUDGET: usize = 1_200;
 
 /// 命中字段：一个词出现在题面还是答案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,6 +404,10 @@ impl QaKeywordIndex {
     /// - `budget`：命中段字符预算，装不下就停（跳过超长块继续试短的）；
     /// - `top_k`：最多注入的块数（报告口径 4-5）；
     /// - `min_score`：最小分阈值，低于该分不注入（见 [`MIN_SCORE`]）。
+    ///
+    /// 三个参数都会 **clamp 到安全区间**：配置可被手改（budget=0 会静默返回空命中，
+    /// top_k=0 同上，min_score 为负等于不设阈值）。前端输入框有同样的区间，
+    /// 这里兜底配置文件与旧版本残留。
     pub fn retrieve_with_min_score(
         &self,
         question: &str,
@@ -386,6 +415,13 @@ impl QaKeywordIndex {
         top_k: usize,
         min_score: f32,
     ) -> QaRetrieval {
+        let budget = budget.clamp(100, 4_000);
+        let top_k = top_k.clamp(1, 10);
+        let min_score = if min_score.is_finite() {
+            min_score.clamp(0.0, 5.0)
+        } else {
+            MIN_SCORE
+        };
         let mut result = QaRetrieval {
             always: self.library.always_text(),
             ..Default::default()
@@ -1578,12 +1614,17 @@ mod tests {
     #[test]
     fn budget_trims_matched_section() {
         let idx = golden_index();
-        // 极小预算：装不下任何整块时命中段为空（常驻段不受影响）。
-        let r = idx.retrieve("接口测试的流程", 10, 5);
+        // 预算 0 被 clamp 到下限（100），不会静默返回空命中，也不会无界注入。
+        let r = idx.retrieve("接口测试的流程", 0, 5);
         assert!(
-            r.matched.is_empty(),
-            "预算 10 字装不下整块，命中段应为空：{}",
+            !r.matched.is_empty(),
+            "预算 0 应被 clamp 到下限而不是静默返回空：{}",
             r.matched
+        );
+        assert!(
+            r.matched.chars().count() <= 100,
+            "clamp 到下限后命中段不应超过 100 字，实际 {} 字",
+            r.matched.chars().count()
         );
         // 正常预算：命中段不超过预算。
         let r = idx.retrieve("接口测试的流程", 200, 5);
@@ -1763,6 +1804,37 @@ mod tests {
                 .sum::<usize>()
         );
         assert_eq!(summary.chunk_count, counts.total());
+    }
+
+    /// 常驻段有字符预算上限：无章节行的文档会被整篇当成一个 Header 块，
+    /// 没有上限就会把整份文档灌进每轮提示词。
+    #[test]
+    fn always_text_respects_char_budget() {
+        let long_header = "整理原则".repeat(QA_ALWAYS_CHAR_BUDGET); // 远超预算
+        let lib = QaLibrary {
+            doc_id: "d".into(),
+            source_file: "f".into(),
+            chunks: vec![QaChunk {
+                doc_id: "d".into(),
+                source_file: "f".into(),
+                chunk_type: QaChunkType::Header,
+                chapter_name: String::new(),
+                chapter_index: 0,
+                question_no: "0".into(),
+                question_text: String::new(),
+                answer_text: long_header,
+                theme_tags: Vec::new(),
+                checklist_items: Vec::new(),
+            }],
+            parse_stats: QaParseStats::default(),
+        };
+        let text = lib.always_text();
+        assert!(
+            text.chars().count() <= QA_ALWAYS_CHAR_BUDGET,
+            "常驻段超预算：{} 字 > {}",
+            text.chars().count(),
+            QA_ALWAYS_CHAR_BUDGET
+        );
     }
 
     // ---- 确定性 / 编码回退 / 解析一致性 / 索引缓存 ----

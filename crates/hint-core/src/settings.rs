@@ -301,8 +301,14 @@ impl OverlayBounds {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    // 必填字段也带 #[serde(default)]：手改配置删掉某个键时，用该字段的合理默认
+    // 值补齐，而不是让整份解析失败（否则会触发「备份 + 全部回默认」）。枚举的
+    // 反序列化本就 lenient，这里补齐字段级默认，与「只丢坏字段」的目标一致。
+    #[serde(default = "default_provider")]
     pub provider: ProviderKind,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub resume: String,
@@ -322,7 +328,9 @@ pub struct Settings {
     /// 旧配置没有这个字段 → 取 0（未知）→ 不做过期判断，不误报。
     #[serde(default)]
     pub materials_changed_at: i64,
+    #[serde(default = "default_answer_style")]
     pub answer_style: AnswerStyle,
+    #[serde(default = "default_trigger_mode")]
     pub trigger_mode: TriggerMode,
     /// 面试采集模式（默认视频）。
     ///
@@ -481,6 +489,19 @@ fn default_stt_language() -> String {
     "zh".to_string()
 }
 
+/// 字段级默认值：与 `Settings::default()` 保持一致，供「配置缺该字段」时补齐。
+fn default_provider() -> ProviderKind {
+    ProviderKind::OpenAi
+}
+
+fn default_answer_style() -> AnswerStyle {
+    AnswerStyle::Pointed
+}
+
+fn default_trigger_mode() -> TriggerMode {
+    TriggerMode::Auto
+}
+
 /// QA 检索段字符预算默认值：与 `qa_index::QA_MATCHED_CHAR_BUDGET` 同源，
 /// 保证「配置缺省」与「检索内置口径」不会各改各的而漂移。
 fn default_qa_matched_budget() -> usize {
@@ -618,12 +639,18 @@ impl Settings {
     /// 首个备份仍用 `settings.json.bad`（保持既有提示文案与用户习惯），
     /// 之后依次 `.bad.1`、`.bad.2`…
     fn unique_backup_path(path: &Path) -> std::path::PathBuf {
-        let first = path.with_extension("json.bad");
+        Self::unique_backup_path_with_suffix(path, "json.bad")
+    }
+
+    /// 同上，但可指定扩展名后缀（读失败副本用 `json.unreadable`，与损坏的
+    /// `.bad` 区分，避免用户/诊断把「被占用」误判成「文件已损坏」）。
+    fn unique_backup_path_with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+        let first = path.with_extension(suffix);
         if !first.exists() {
             return first;
         }
         for seq in 1..100 {
-            let candidate = path.with_extension(format!("json.bad.{seq}"));
+            let candidate = path.with_extension(format!("{suffix}.{seq}"));
             if !candidate.exists() {
                 return candidate;
             }
@@ -642,10 +669,17 @@ impl Settings {
             // 读失败但不是「不存在」（权限、被占用、IO 错误）：不能当作「文件损坏」
             // 去备份改名，更不能静默——否则用户下次保存时，默认值会覆盖磁盘上
             // 可能完好的配置（简历、项目资料全丢）。记 WARN 留证，本次按默认值运行。
+            //
+            // 额外做一次**尽力而为的副本备份**：读取失败可能是瞬时占用（杀毒扫描、
+            // 索引器），此刻复制也可能失败；但只要能复制成功，后面即使被保存覆盖
+            // 也有据可查。备份名带 `unreadable`，与「损坏」的 `.bad` 区分开。
             Err(error) => {
+                let backup = Self::unique_backup_path_with_suffix(path, "json.unreadable");
+                let copied = std::fs::copy(path, &backup).is_ok();
                 tracing::warn!(
                     %error,
                     path = %path.display(),
+                    backup = if copied { backup.display().to_string() } else { String::new() },
                     "读取配置文件失败（非「文件不存在」），本次按默认值运行；\
                      请检查文件权限或是否被其它进程占用"
                 );
@@ -1421,6 +1455,24 @@ mod tests {
         assert_eq!(parsed.proxy_mode, crate::proxy::ProxyMode::System);
         assert_eq!(parsed.resume, "我的完整简历", "简历不能因枚举坏值丢失");
         assert_eq!(parsed.projects, "我的项目资料");
+    }
+
+    /// 手改配置删掉必填字段（provider/baseUrl/model/answerStyle/triggerMode）时，
+    /// 用字段级默认补齐，而不是让整份解析失败（否则会触发「备份 + 全部回默认」）。
+    #[test]
+    fn missing_required_fields_fall_back_to_defaults() {
+        let parsed: Settings = serde_json::from_value(serde_json::json!({
+            "resume": "我的简历",
+            "projects": "我的项目"
+        }))
+        .expect("缺必填字段也不该让整份配置解析失败");
+        assert_eq!(parsed.provider, ProviderKind::OpenAi);
+        assert_eq!(parsed.base_url, "");
+        assert_eq!(parsed.model, "");
+        assert_eq!(parsed.answer_style, AnswerStyle::Pointed);
+        assert_eq!(parsed.trigger_mode, TriggerMode::Auto);
+        assert_eq!(parsed.resume, "我的简历", "无关字段不能被丢");
+        assert_eq!(parsed.projects, "我的项目");
     }
 
     /// 合法的枚举值仍然精确解析（宽容解析不能把有效值也落默认）。

@@ -226,11 +226,14 @@ fn pick_installer(release: &Release) -> Option<&Asset> {
 ///
 /// ## 判据
 ///
-/// 只取路径的**末段**：
+/// 只取路径的**末段**，且末段必须是本程序安装包的命名（`hint_<版本>_x64-setup.exe`）：
 /// - `"hint_1.2.0_x64-setup.exe"` → 原样；
-/// - `"../evil.exe"` → `"evil.exe"`（穿越被剥掉）；
-/// - `"/abs/path/x.exe"` → `"x.exe"`（绝对路径被剥成末段）；
+/// - `"../evil.exe"` → `"evil.exe"`（穿越被剥掉，但不是本程序命名 → 拒绝）；
+/// - `"/abs/path/x.exe"` → `"x.exe"`（绝对路径被剥成末段，非本程序命名 → 拒绝）；
 /// - 没有末段（空串、纯分隔符、`"."`/`".."`）→ 报错，拒绝下载。
+///
+/// 末段必须是本程序命名，才能保证「下载并执行的 exe 一定是我们自己的安装包」，
+/// 与 [`prune_stale_installers`] 的归属判据一致。
 ///
 /// 抽成纯函数是为了能被单测钉住：内联在命令层时，「穿越被剥掉」这条判据
 /// 没有测试，改错（比如改用 `strip_prefix` 只剥一次）不会让任何测试变红，
@@ -242,6 +245,11 @@ pub fn installer_dest_name(installer_name: &str) -> Result<String, String> {
     let name = last.to_string_lossy().into_owned();
     if name.is_empty() {
         return Err("安装包文件名无效".to_string());
+    }
+    // 只接受本项目安装包的命名（`hint_<版本>_x64-setup.exe`）：防止异常 API 资产名
+    // 让落盘/执行的文件与本程序无关，且与 `prune_stale_installers` 的归属判据一致。
+    if !is_own_installer_file(&name) {
+        return Err(format!("安装包文件名不是本程序的安装包：{name}"));
     }
     Ok(name)
 }
@@ -427,6 +435,17 @@ pub async fn download_installer(
     dest: &Path,
     proxy: Option<&str>,
 ) -> Result<u64, String> {
+    // 初始 URL 也校验主机：壳层虽已按前缀白名单挡过一次，但本函数是 public，
+    // 其它调用点未必挡；下载器自身也要能拒绝非更新链路主机的初始地址。
+    let initial_host = reqwest::Url::parse(&info.installer_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string));
+    if !host_allowed(initial_host.as_deref()) {
+        return Err(format!(
+            "安装包下载地址不是允许的更新源：{}",
+            info.installer_url.trim()
+        ));
+    }
     let client = build_client(proxy)?;
     let mut response = client
         .get(&info.installer_url)
@@ -538,33 +557,31 @@ mod tests {
             "hint_1.2.0_x64-setup.exe"
         );
 
-        // 相对穿越：只剩末段
+        // 带穿越前缀但末段是本程序安装包：剥成末段后仍合法
         assert_eq!(
-            installer_dest_name("../evil.exe").unwrap(),
-            "evil.exe",
+            installer_dest_name("../hint_1.2.0_x64-setup.exe").unwrap(),
+            "hint_1.2.0_x64-setup.exe",
             "../ 必须被剥掉，否则安装包会写到临时目录之外"
         );
-
-        // **多段穿越**：只剥一次是不够的
         assert_eq!(
-            installer_dest_name("../../../etc/passwd").unwrap(),
-            "passwd",
+            installer_dest_name("../../../etc/hint_1.2.0_x64-setup.exe").unwrap(),
+            "hint_1.2.0_x64-setup.exe",
             "多段穿越必须全部剥掉，只 strip_prefix 一次会漏"
         );
-
-        // 绝对路径：剥成末段，不会从根写
         assert_eq!(
-            installer_dest_name("/abs/path/x.exe").unwrap(),
-            "x.exe",
-            "绝对路径必须被剥成末段"
+            installer_dest_name("C:\\Windows\\hint_1.2.0_x64-setup.exe").unwrap(),
+            "hint_1.2.0_x64-setup.exe",
+            "Windows 路径分隔符也要剥掉"
         );
 
-        // Windows 风格分隔符同样要剥（资产名理论上用正斜杠，但用户机器上
-        // 会经过各种工具处理，不能假设只有一种分隔符）
-        assert_eq!(
-            installer_dest_name("C:\\Windows\\evil.exe").unwrap(),
-            "evil.exe",
-            "Windows 路径分隔符也要剥掉"
+        // 末段不是本程序安装包命名：拒绝，绝不下载/执行非本项目文件
+        assert!(
+            installer_dest_name("../evil.exe").is_err(),
+            "非本程序命名的 exe 必须拒绝"
+        );
+        assert!(
+            installer_dest_name("/abs/path/x.exe").is_err(),
+            "非本程序命名的绝对路径也要拒绝"
         );
 
         // 空名 / 无末段：拒绝下载，而不是写出空文件

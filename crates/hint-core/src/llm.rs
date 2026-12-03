@@ -357,6 +357,29 @@ fn truncate(text: &str, max_chars: usize) -> String {
 /// 错误响应体最多读取的字节数；避免异常端点返回超大 body 撑爆内存。
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
 
+/// 非 SSE 兜底路径（Gemini 等返回整块 JSON / 文本）的响应体上限。
+///
+/// 正常答案远小于此值；异常/恶意端点返回超大 body 时截断而不是整读进内存。
+/// 比 SSE 单行上限略小——这条路径是一次性读完整个 body，不是逐行流式。
+const NON_SSE_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+/// 有上限地读取完整响应体：最多读 `limit` 字节，超出部分丢弃。
+///
+/// 用于非流式的兜底路径（返回整块 JSON 或文本的端点），与 [`read_error_body`]
+/// 的区别是上限更大且不关心取消（这类响应通常很小、一次性返回）。
+async fn read_body_capped(response: reqwest::Response, limit: usize) -> String {
+    let mut stream = response.bytes_stream();
+    let mut collected = Vec::new();
+    while collected.len() < limit {
+        match stream.next().await {
+            Some(Ok(chunk)) => collected.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    let end = collected.len().min(limit);
+    String::from_utf8_lossy(&collected[..end]).into_owned()
+}
+
 /// 有上限地读取错误响应体：最多读 `ERROR_BODY_LIMIT` 字节，超出部分直接丢弃。
 ///
 /// 服务端回了非 2xx 之后仍可能挂着不发 body；这里与取消标记做 select，
@@ -479,7 +502,7 @@ async fn openai_models(
     let url = openai_models_url(&settings.base_url);
     let response = client.get(url).bearer_auth(api_key).send().await?;
     let response = ensure_success(response, settings, None).await?;
-    let raw = response.text().await?;
+    let raw = read_body_capped(response, NON_SSE_BODY_LIMIT).await;
     let value = parse_json_response(&raw)?;
     Ok(models_from_ids(value["data"].as_array()))
 }
@@ -497,7 +520,7 @@ async fn anthropic_models(
         .send()
         .await?;
     let response = ensure_success(response, settings, None).await?;
-    let raw = response.text().await?;
+    let raw = read_body_capped(response, NON_SSE_BODY_LIMIT).await;
     let value = parse_json_response(&raw)?;
     Ok(models_from_ids(value["data"].as_array()))
 }
@@ -514,7 +537,7 @@ async fn gemini_models(
         .send()
         .await?;
     let response = ensure_success(response, settings, None).await?;
-    let raw = response.text().await?;
+    let raw = read_body_capped(response, NON_SSE_BODY_LIMIT).await;
     let value = parse_json_response(&raw)?;
     Ok(models_from_gemini(&value))
 }
@@ -575,7 +598,7 @@ async fn openai(
         .send()
         .await?;
     let response = ensure_success(response, settings, None).await?;
-    let raw = response.text().await?;
+    let raw = read_body_capped(response, NON_SSE_BODY_LIMIT).await;
 
     let value = parse_json_response(&raw)?;
     let text = ensure_text(value["choices"][0]["message"]["content"].as_str(), &raw)?;
@@ -601,7 +624,7 @@ async fn anthropic(
         .send()
         .await?;
     let response = ensure_success(response, settings, None).await?;
-    let raw = response.text().await?;
+    let raw = read_body_capped(response, NON_SSE_BODY_LIMIT).await;
 
     let value = parse_json_response(&raw)?;
     // content 里可能有 thinking / tool_use 块，取第一个 text 块。
@@ -636,7 +659,7 @@ async fn gemini(
         .send()
         .await?;
     let response = ensure_success(response, settings, None).await?;
-    let raw = response.text().await?;
+    let raw = read_body_capped(response, NON_SSE_BODY_LIMIT).await;
 
     let value = parse_json_response(&raw)?;
     let text = gemini_text_of(&value);
@@ -1359,7 +1382,7 @@ async fn gemini_stream(
         )
         .await?;
     } else {
-        let raw = response.text().await?;
+        let raw = read_body_capped(response, NON_SSE_BODY_LIMIT).await;
         let trimmed = raw.trim_start();
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
             let value = parse_json_response(trimmed)?;

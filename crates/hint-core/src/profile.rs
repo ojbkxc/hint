@@ -175,7 +175,6 @@ const STRUCTURAL_WORDS: &[&str] = &[
     "经历",
     "经验",
     "做过",
-    "做过",
     "有什么",
     "什么",
     "怎么",
@@ -183,7 +182,6 @@ const STRUCTURAL_WORDS: &[&str] = &[
     "介绍",
     "讲讲",
     "说说",
-    "介绍",
     "一下",
     "你的",
     "你们",
@@ -271,14 +269,20 @@ impl Profile {
         let mut result = Retrieval::default();
 
         // —— 常驻段 ——
+        // 先收 Basics 再收 Skill：Basics 是「姓名/年限/岗位」这类身份信息，
+        // 丢了整段回答就没有主体；Skill 只是加分项。若按原顺序遍历，前面的
+        // 长 Skill 可能先占满预算，导致后面的 Basics 被 continue 跳过。
         let mut always_used = 0usize;
-        for fact in self.facts.iter().filter(|f| f.kind.is_always_included()) {
+        for fact in self
+            .facts
+            .iter()
+            .filter(|f| f.kind == FactKind::Basics)
+            .chain(self.facts.iter().filter(|f| f.kind == FactKind::Skill))
+        {
             let cost = line_cost(&result.always, fact);
             if always_used + cost > ALWAYS_CHAR_BUDGET {
-                // 基本信息还没出现时不能停：先保证 Basics 至少有一条。
-                if !result.always.is_empty() {
-                    continue;
-                }
+                // 装不下就跳过，继续试后面的（短的 Skill 可能还塞得下）。
+                continue;
             }
             push_line(&mut result.always, fact, &mut always_used);
         }
@@ -663,10 +667,13 @@ const STOP_WORDS: &[&str] = &[
 ///
 /// IDF（1/df）已能压低高频词，但这类词在 QA 语料里几乎每题都出现，连 IDF 都压
 /// 不平，故在分词层再降一档，让「接口」「JMeter」这类真正的主题词浮上来。
+///
+/// 注意：`基本/原理/概念/定义/意义` 已在 [`STOP_WORDS`] 里被直接丢弃（先于本表
+/// 判断），故本表不再重复列出，避免误导后来维护者以为它们在降权而非丢弃。
 const DOWNWEIGHT_WORDS: &[&str] = &[
     "测试", "流程", "内容", "方法", "区别", "问题", "方面", "情况", "目的", "要求", "标准", "相关",
     "不同", "包括", "包含", "分为", "常用", "常见", "作用", "用途", "特点", "优势", "劣势", "因素",
-    "条件", "步骤", "过程", "基本", "原理", "概念", "定义", "意义",
+    "条件", "步骤", "过程",
 ];
 
 /// 复合术语：多字技术术语，作为整体匹配并给 2.0 权重加成。
@@ -1208,6 +1215,30 @@ mod tests {
             r.always.chars().count()
         );
         assert!(r.always.contains("张三"), "基本信息不能被技能挤掉");
+    }
+
+    /// Basics 排在大量长 Skill 之后时，也必须被优先收进常驻段——
+    /// 若按原顺序遍历，前面的长 Skill 会先占满预算，把 Basics 挤掉。
+    #[test]
+    fn basics_survives_even_when_ordered_after_skills() {
+        let mut profile = Profile::default();
+        for i in 0..30 {
+            profile.facts.push(Fact::new(
+                FactKind::Skill,
+                format!("技能{i}:{}", "很熟练".repeat(30)),
+                vec![],
+            ));
+        }
+        // Basics 放在最后，模拟整理顺序把身份信息排到了技能之后。
+        profile
+            .facts
+            .push(Fact::new(FactKind::Basics, "李四 | 6年 | 本科", vec![]));
+        let r = profile.retrieve("随便问");
+        assert!(
+            r.always.contains("李四"),
+            "Basics 即使在末尾也不能被技能挤掉：{}",
+            r.always
+        );
     }
 
     #[test]
