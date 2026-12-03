@@ -1080,6 +1080,10 @@ pub(crate) fn start_session(app: &AppHandle) -> Result<i64, String> {
     {
         let _ = window.show();
         let _ = window.set_focusable(true);
+        // 只通知界面按钮更新，**不写盘**：配置里的 overlay_visible 是「下次启动
+        // 要不要弹出」的用户意图，会话自动显示只是瞬时状态，不该改写它。但界面
+        // 按钮必须知道浮层现在可见了，否则文案停在「显示浮层」、点一下做相反操作。
+        emit(app, EVT_OVERLAY_VISIBLE, true);
     }
     tracing::info!(session_id, "session started");
     Ok(session_id)
@@ -1244,6 +1248,8 @@ pub(crate) fn stop_session(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("overlay") {
         let _ = window.set_focusable(false);
         let _ = window.hide();
+        // 与开始面试的自动显示对称：只通知界面按钮，不改写磁盘上的用户意图。
+        emit(app, EVT_OVERLAY_VISIBLE, false);
     }
     emit(app, EVT_LEVELS, json!({ "mic": 0.0, "system": 0.0 }));
     emit_status(app, "idle", "会话已结束");

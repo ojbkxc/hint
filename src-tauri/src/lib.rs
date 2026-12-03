@@ -90,6 +90,9 @@ pub(crate) struct AppState {
     /// 用 `Arc<AtomicU64>` 是因为要移进保存线程里比对；`AppState` 本身不能
     /// 被线程捕获（它由 Tauri 托管）。
     pub(crate) overlay_bounds_gen: Arc<AtomicU64>,
+    /// 是否已有一个几何防抖线程在睡。拖动事件每秒几十个，逐个起线程会瞬时堆积
+    /// 上百个休眠线程；已有线程时只递增代数，由它醒来后继续等，不再新起线程。
+    pub(crate) overlay_bounds_sleeper: Arc<AtomicBool>,
     /// 会话数据库；`hint_store::Store` 不是 `Sync`，统一用 `Mutex` 保护。
     pub(crate) store: Mutex<Store>,
     /// 语音模型管理器（内部状态全 `Arc` 共享，可克隆）。
@@ -107,6 +110,13 @@ pub(crate) struct AppState {
     /// 与 `session` 完全分开：截图问答不参与面试会话的生命周期，也不被
     /// `stop_session` 取消；两者只共享「同一份模型配置」这个前提。
     pub(crate) capture: Mutex<Option<Arc<crate::commands::CaptureRun>>>,
+    /// 是否正在「隐藏选区窗口 → 抓屏」的短暂窗口期（约几十毫秒）。
+    ///
+    /// `finish_capture` 先隐藏选区窗口再等桌面稳定后才抓屏；这段时间里若用户
+    /// 再按 Ctrl+Shift+S，新的选区窗口会被抓进截图。置位期间 `start_capture`
+    /// 直接忽略这次触发。用 `Arc` 是为了让抓屏函数里的 RAII 守卫持有克隆，
+    /// 不依赖 `State` 的借用生命周期。
+    pub(crate) capture_shot_in_flight: Arc<AtomicBool>,
 }
 
 /// 分发线程完成信号：`(Mutex<bool>, Condvar)` 是「完成标志 + 唤醒」对，
@@ -553,14 +563,26 @@ const OVERLAY_BOUNDS_DEBOUNCE: std::time::Duration = std::time::Duration::from_m
 /// 醒来后如果计数没再变（说明用户停手了），才真正读窗口几何并写盘。计数变了就说明
 /// 还在拖，什么都不做——最后由最新那次线程负责保存。
 fn schedule_overlay_bounds_save(app: tauri::AppHandle, state: &AppState) {
-    let generation = state.overlay_bounds_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    state.overlay_bounds_gen.fetch_add(1, Ordering::AcqRel);
+    // 已有一个防抖线程在睡：只递增代数即可，它醒来发现代数变了会继续睡。
+    // 拖动时每秒几十个事件，逐个起线程会堆积上百个休眠线程。
+    if state.overlay_bounds_sleeper.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let generation_ref = state.overlay_bounds_gen.clone();
+    let sleeper = state.overlay_bounds_sleeper.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(OVERLAY_BOUNDS_DEBOUNCE);
-        // 期间又有新事件 → 交给更新的那次线程处理。
-        if generation_ref.load(Ordering::Acquire) != generation {
-            return;
+        loop {
+            let seen = generation_ref.load(Ordering::Acquire);
+            std::thread::sleep(OVERLAY_BOUNDS_DEBOUNCE);
+            // 这一整个静默窗口内没有新事件 → 用户停手了，退出循环去保存。
+            if generation_ref.load(Ordering::Acquire) == seen {
+                break;
+            }
         }
+        // 先复位标志再保存：若复位后又来了新事件，新线程会接手（它递增代数、
+        // swap 成功、重新睡一个窗口），本线程保存的是当前最新几何，不冲突。
+        sleeper.store(false, Ordering::Release);
         let Some(window) = app.get_webview_window("overlay") else {
             return;
         };
@@ -619,16 +641,9 @@ impl AppState {
                 (fallback, Some(error.to_string()))
             }
         };
-        // 保留最近 30 天的会话记录；清理失败不影响启动。
-        match store.cleanup_older_than_days(30) {
-            Ok(removed) if removed > 0 => {
-                tracing::info!(removed, "已清理 30 天前的会话记录");
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, "清理旧会话记录失败");
-            }
-        }
+        // 不自动清理旧会话记录：面试复盘的价值在于「想回看就能回看」，按天数
+        // 静默删除用户历史是不可逆的数据丢失，且界面与配置都没有任何提示或开关。
+        // 需要腾空间时由用户在「会话复盘」页手动清理空会话或清空全部。
         // 这里就加载一次配置，把「是否损坏」记下来：日志系统此时还没初始化，
         // 损坏警告只能延后到 setup 里发（见 `settings_corrupted` 的说明）。
         let settings_path = data_dir.join("settings.json");
@@ -641,6 +656,7 @@ impl AppState {
             store_degraded_reason,
             close_tip_shown: AtomicBool::new(false),
             overlay_bounds_gen: Arc::new(AtomicU64::new(0)),
+            overlay_bounds_sleeper: Arc::new(AtomicBool::new(false)),
             store: Mutex::new(store),
             model: ModelManager::new(model_root(data_dir)),
             session: Mutex::new(None),
@@ -648,6 +664,7 @@ impl AppState {
             dispatch_done: Mutex::new(None),
             lifecycle: Mutex::new(LifecycleQueue::default()),
             capture: Mutex::new(None),
+            capture_shot_in_flight: Arc::new(AtomicBool::new(false)),
         })
     }
 }

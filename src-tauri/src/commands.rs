@@ -513,11 +513,16 @@ pub async fn check_update_now(
     }
 }
 
-/// 更新安装包的允许来源：本项目的 GitHub Releases 资产及其 CDN 跳转目标。
-const UPDATE_ALLOWED_URL_PREFIXES: [&str; 2] = [
-    "https://github.com/ojbkxc/hint/releases/download/",
-    "https://objects.githubusercontent.com/",
-];
+/// 更新安装包初始 URL 的允许来源：**只有**本项目的 GitHub Releases 下载路径。
+///
+/// 只放行 `https://github.com/ojbkxc/hint/releases/download/` 这一精确前缀：
+/// - 不接受裸 CDN 主机（`objects.githubusercontent.com/...`）作为**初始**地址——
+///   那是 GitHub 所有仓库 release 资产的公共 CDN，任意攻击者仓库的
+///   `*_x64-setup.exe` 都能挂在那里。CDN 只应作为 github.com 下载链接的**重定向
+///   目标**出现，由 `hint_core::download_installer` 的逐跳重定向策略校验；
+/// - 叠加文件名必须是本项目安装包命名（见 `installer_dest_name`），两者一起才
+///   真正把「下载并执行的 exe」钉死在本项目产物上。
+const UPDATE_ALLOWED_URL_PREFIX: &str = "https://github.com/ojbkxc/hint/releases/download/";
 
 /// 安装包大小上限。正常安装包约 8–10 MB，150 MB 给未来增长留足余量；
 /// 超过说明下载源被换成了大文件（磁盘填满攻击）或下载链路异常。
@@ -527,16 +532,13 @@ const UPDATE_MAX_BYTES: u64 = 150 * 1024 * 1024;
 ///
 /// `UpdateInfo` 是前端回传的（`check_update` → 界面 → `download_update`），
 /// 等于把「下载什么」交给了 webview 一侧。白名单把可下载范围钉死在本项目的
-/// GitHub Releases 上：即使 webview 被注入，也只能下载真安装包。
+/// GitHub Releases 下载路径上：即使 webview 被注入，也只能下载真安装包。
 ///
 /// 注：**重定向目标**（github.com → objects.githubusercontent.com）由
 /// `hint_core::download_installer` 内部的逐跳重定向策略校验（只放行 GitHub
 /// 更新链路主机，且限制跳数）；壳层这里只校验初始 URL。
 fn is_allowed_installer_url(url: &str) -> bool {
-    let url = url.trim();
-    UPDATE_ALLOWED_URL_PREFIXES
-        .iter()
-        .any(|prefix| url.starts_with(prefix))
+    url.trim().starts_with(UPDATE_ALLOWED_URL_PREFIX)
 }
 
 /// 下载安装包到本地，返回落盘路径。配合 check_update 使用。
@@ -692,7 +694,7 @@ pub fn search_sessions(state: State<'_, AppState>, query: String) -> Result<Vec<
 ///
 /// 传前端当前档案，预览就反映**眼前的编辑状态**（与 `organize_profile` 接受表单
 /// 配置同一套思路）。前端没传时才退回磁盘。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn profile_retrieve_preview(
     profile: Option<hint_core::Profile>,
     state: State<'_, AppState>,
@@ -849,7 +851,7 @@ pub async fn organize_profile(
 ///
 /// 读文件走壳层 `import::document_text`（UTF-16 BOM / GBK 回退），中文 Windows
 /// 上的老 txt 不会因编码解析成空。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn qa_library_import(
     state: State<'_, AppState>,
     path: String,
@@ -978,7 +980,7 @@ pub fn qa_library_save(
 /// 时，读磁盘会看到旧库），没传则读 qa_index 文件。检索参数（预算 / top-k /
 /// 最小分阈值）全部取自配置，与 `system_prompt_for` 装配时**完全相同**，
 /// 预览与实际发送不可能不一致。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn qa_retrieve_preview(
     library: Option<hint_core::qa_index::QaLibrary>,
     state: State<'_, AppState>,
@@ -1643,14 +1645,15 @@ pub(crate) fn persist_overlay_visible(app: &AppHandle, visible: bool) {
     {
         let _write_guard = crate::lock_settings_file();
         let mut settings = Settings::load(&state.settings_path);
-        // 与上次相同就不写盘，避免每次切换都碰文件时间戳。
-        if settings.overlay_visible == visible {
-            return;
-        }
-        settings.overlay_visible = visible;
-        if let Err(error) = settings.save(&state.settings_path) {
-            // 落盘失败不该让「显示/隐藏」本身失败——用户按了就要生效。
-            tracing::warn!(%error, visible, "保存浮层显示状态失败");
+        // 与上次相同就不写盘，避免每次切换都碰文件时间戳。注意：**只跳过写盘，
+        // 不跳过下面的事件**——会话开始/结束的自动 show/hide 可能调用本函数时
+        // 磁盘值恰好没变，但界面按钮仍需收到最新可见性（否则文案停在旧状态）。
+        if settings.overlay_visible != visible {
+            settings.overlay_visible = visible;
+            if let Err(error) = settings.save(&state.settings_path) {
+                // 落盘失败不该让「显示/隐藏」本身失败——用户按了就要生效。
+                tracing::warn!(%error, visible, "保存浮层显示状态失败");
+            }
         }
     }
     // 通知界面：托盘与 Ctrl+Shift+H 两条入口不经过前端，不发事件的话
@@ -2124,6 +2127,16 @@ impl CaptureRun {
 
 #[tauri::command]
 pub fn start_capture(app: AppHandle) -> Result<(), String> {
+    // 上一轮「隐藏窗口 → 抓屏」还没完成时忽略本次触发：否则新弹出的选区窗口
+    // 会被截进上一张图。用户再按一次即可，不报错打断。
+    let state = app.state::<AppState>();
+    if state
+        .capture_shot_in_flight
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        tracing::info!("上一次截图还在抓屏，忽略本次 Ctrl+Shift+S");
+        return Ok(());
+    }
     let window = app
         .get_webview_window(CAPTURE_WINDOW)
         .ok_or_else(|| "截图窗口未创建，请检查 tauri.conf.json。".to_string())?;
@@ -2175,6 +2188,19 @@ pub async fn finish_capture(
     height: f64,
     dpr: f64,
 ) -> Result<(), String> {
+    // 抓屏窗口期：置位后 `start_capture` 会忽略新的触发，避免新选区窗口被截进图。
+    // 用 RAII 守卫保证任何返回路径都会复位（包括截图失败提前 return）。
+    struct ShotGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for ShotGuard {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _shot_guard = {
+        let flag = std::sync::Arc::clone(&app.state::<AppState>().capture_shot_in_flight);
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        ShotGuard(flag)
+    };
     // 先收起选区遮罩再截图：遮罩本身就在屏幕上，不收起会把自己截进去。
     // 浮层（答案区）不会进图靠的是 `WDA_EXCLUDEFROMCAPTURE`（启动时按
     // `overlay_content_protected` 设置）；用户在设置里关掉后，浮层就会被一起截进来。
@@ -2607,17 +2633,16 @@ mod tests {
         assert!(key_provided(Some(" sk-test ")));
     }
 
-    /// 更新安装包的下载来源白名单：只认本项目的 GitHub Releases 与其 CDN。
+    /// 更新安装包的下载来源白名单：只认本项目 GitHub Releases 的精确下载路径。
     #[test]
     fn installer_url_allowlist_is_exact() {
         assert!(is_allowed_installer_url(
             "https://github.com/ojbkxc/hint/releases/download/v1.2.0/hint_1.2.0_x64-setup.exe"
         ));
-        assert!(is_allowed_installer_url(
-            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/x"
-        ));
         for bad in [
             "https://evil.example.com/hint_1.2.0_x64-setup.exe",
+            // 裸 CDN 主机不作为初始地址：任意仓库的资产都在这里，必须拒绝
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/x",
             // 前缀相似但不是同一仓库/路径
             "https://github.com/other/repo/releases/download/v1/hint_x64-setup.exe",
             "https://github.com/ojbkxc/hint/releases/tag/v1.2.0",
