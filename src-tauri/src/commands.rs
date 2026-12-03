@@ -712,6 +712,50 @@ pub fn profile_retrieve_preview(
     Ok(profile.retrieve(&question))
 }
 
+/// 「简历 / 项目资料」文本框里的内联资料，由前端随 `organize_profile`
+/// 一起传入（`inlineDocuments`）。
+///
+/// ## 为什么要有它
+///
+/// 整理档案原先只认文件对话框选中的磁盘文件。用户已经把简历/项目内容粘贴在
+/// 设置页文本框里（这些文本会随配置保存、用于旧的全量注入路径），整理时却
+/// 得再选一遍文件——同一份资料维护两份，用户反馈这是设计缺陷。内联文档让
+/// 「文本框里的内容」直接参与整理，来源名取用户填的标签（如「简历」）。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineDocument {
+    pub name: String,
+    pub text: String,
+}
+
+/// 合并文件文档与内联文档，作为整理调用的输入。
+///
+/// 规则：
+/// - 文件文档保持原样（读取失败/内容为空已在读文件阶段筛掉）；
+/// - 内联文档过滤 `text.trim()` 为空的项（只有空白的文本框不参与整理）；
+/// - 内联文档 `name` 为空（或只有空白）时用「内联资料」兜底——来源名会展示
+///   在档案的 `sources` 里，空名字会让用户看不出这条事实从哪来。
+fn merge_inline_documents(
+    loaded: Vec<(String, String)>,
+    inline_documents: Option<Vec<InlineDocument>>,
+) -> Vec<(String, String)> {
+    let mut loaded = loaded;
+    if let Some(inline) = inline_documents {
+        for document in inline {
+            if document.text.trim().is_empty() {
+                continue;
+            }
+            let name = if document.name.trim().is_empty() {
+                "内联资料".to_string()
+            } else {
+                document.name
+            };
+            loaded.push((name, document.text));
+        }
+    }
+    loaded
+}
+
 /// 整理面试档案：把多份文档交给模型压成可检索的事实列表。
 ///
 /// ## 为什么单独做一步
@@ -730,12 +774,10 @@ pub fn profile_retrieve_preview(
 pub async fn organize_profile(
     state: State<'_, AppState>,
     documents: Vec<String>,
+    inline_documents: Option<Vec<InlineDocument>>,
     settings: Option<Settings>,
     api_key: Option<String>,
 ) -> Result<hint_core::Profile, String> {
-    if documents.is_empty() {
-        return Err("请先选择至少一份资料文档。".to_string());
-    }
     let settings = settings.unwrap_or_else(|| Settings::load(&state.settings_path));
     // 与 test_llm 同一条防线：Key 从凭据管理器回落时，整理用的端点必须是
     // 已保存的那个，否则已保存的 Key 会被发往表单里任意填写的地址。
@@ -768,8 +810,14 @@ pub async fn organize_profile(
             Err(error) => failed.push(format!("{path}（{error}）")),
         }
     }
+    // 合并内联资料（文本框内容），再判断整体是否为空。错误信息同时覆盖两种
+    // 来源：用户可能只填了文本框、也可能只选了文件，说清楚两头都能补。
+    let loaded = merge_inline_documents(loaded, inline_documents);
     if loaded.is_empty() {
-        return Err(format!("选中的资料都读不出来：{}", failed.join("；")));
+        // 0 命中时 `failed` 的细节（哪份文件读失败/为空）不再出现在用户错误里
+        // （错误文案要说清两种来源怎么补），只留日志排查「选了文件却报空」。
+        tracing::warn!(failed = %failed.join("；"), "整理输入为空：没有可用的文件或内联资料");
+        return Err("请先选择资料文档，或在「简历 / 项目资料」里填写内容后再整理。".to_string());
     }
 
     let user_prompt = hint_core::profile::organize_user_prompt(&loaded);
@@ -817,10 +865,10 @@ pub async fn organize_profile(
         );
     }
 
-    let sources = loaded.into_iter().map(|(name, _)| name).collect();
+    let sources: Vec<String> = loaded.into_iter().map(|(name, _)| name).collect();
     tracing::info!(
         facts = facts.len(),
-        sources = documents.len(),
+        sources = sources.len(),
         failed = failed.len(),
         "面试档案整理完成"
     );
@@ -2762,6 +2810,86 @@ mod tests {
             ..Default::default()
         };
         assert!(build_capture_system_prompt(&outline).contains("5-7 条要点"));
+    }
+
+    // ---- 内联资料合并（organize_profile 的纯函数部分） ----
+
+    fn inline(name: &str, text: &str) -> InlineDocument {
+        InlineDocument {
+            name: name.to_string(),
+            text: text.to_string(),
+        }
+    }
+
+    /// 内联文档应与文件文档一起进 `loaded`：文件来源在前（保持原有顺序）、
+    /// 内联在后；名字保留用户填的标签（它会被展示在档案 `sources` 里）。
+    #[test]
+    fn merge_inline_documents_appends_after_file_documents() {
+        let loaded = merge_inline_documents(
+            vec![("简历.docx".into(), "文件内容".into())],
+            Some(vec![inline("简历", "文本框里的简历内容")]),
+        );
+        assert_eq!(
+            loaded,
+            vec![
+                ("简历.docx".to_string(), "文件内容".to_string()),
+                ("简历".to_string(), "文本框里的简历内容".to_string()),
+            ]
+        );
+    }
+
+    /// 空内容过滤：`text.trim()` 为空的内联项不参与整理——把空白文本塞给
+    /// 模型只会白烧 token，还可能被解析成空事实。
+    #[test]
+    fn merge_inline_documents_drops_blank_texts() {
+        let loaded = merge_inline_documents(
+            vec![],
+            Some(vec![
+                inline("简历", ""),
+                inline("项目", "   \n\t "),
+                inline("作品", "有内容"),
+            ]),
+        );
+        assert_eq!(loaded, vec![("作品".to_string(), "有内容".to_string())]);
+    }
+
+    /// 名字为空（或只有空白）时用「内联资料」兜底：来源名空串会在档案
+    /// `sources` 里渲染成无名来源，用户看不出这条事实从哪来。
+    #[test]
+    fn merge_inline_documents_defaults_missing_names() {
+        let loaded = merge_inline_documents(
+            vec![],
+            Some(vec![inline("", "内容一"), inline("  ", "内容二")]),
+        );
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["内联资料", "内联资料"]
+        );
+    }
+
+    /// 前端没传内联（`None`，旧版本前端或未填文本框）时行为不变：文件文档
+    /// 原样返回，不追加任何东西。
+    #[test]
+    fn merge_inline_documents_keeps_file_documents_when_none() {
+        let files = vec![("a.txt".to_string(), "内容".to_string())];
+        let loaded = merge_inline_documents(files.clone(), None);
+        assert_eq!(loaded, files);
+    }
+
+    /// 反序列化形状：前端传 `inlineDocuments`（camelCase）。形状错了
+    /// Tauri 会在运行时报「缺少字段」，这里直接钉住 serde 契约。
+    #[test]
+    fn inline_documents_deserializes_from_camel_case_json() {
+        let parsed: Vec<InlineDocument> = serde_json::from_value(serde_json::json!([
+            { "name": "简历", "text": "内容" },
+            { "name": "项目资料", "text": "项目内容" }
+        ]))
+        .expect("camelCase 字段应能解析");
+        assert_eq!(parsed[0].name, "简历");
+        assert_eq!(parsed[1].text, "项目内容");
     }
 }
 

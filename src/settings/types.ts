@@ -58,7 +58,7 @@ export type ProfileFact = {
   tags: string[];
 };
 
-/** 整理后的面试档案。`null` = 没整理过，走「简历/项目资料整段发送」的老路径。 */
+/** 整理后的个人档案。`null` = 没整理过，走「简历/项目资料整段发送」的老路径。 */
 export type Profile = {
   organizedAt: number;
   sources: string[];
@@ -186,7 +186,7 @@ export type Settings = {
    */
   overlayBounds: OverlayBounds | null;
   /**
-   * 整理后的面试档案。
+   * 整理后的个人档案。
    *
    * 与 `overlayBounds` 同理：前端**只透传、不编辑**，但必须带在类型与
    * normalizeSettings 里——保存配置时用整个对象覆盖，丢了它就白整理了。

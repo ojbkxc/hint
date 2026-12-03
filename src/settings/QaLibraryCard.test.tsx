@@ -139,6 +139,18 @@ beforeEach(() => {
   dialog.state.nextSelection = null;
 });
 
+describe("QaLibraryCard —— 定位文案", () => {
+  it("标题与说明讲清「通用题库 ≠ 个人资料」，并与个人档案区分", () => {
+    renderCard();
+    expect(
+      screen.getByText("面试题库（通用参考答案，可选）"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/不是你的个人资料/)).toBeInTheDocument();
+    expect(screen.getByText(/整理成个人档案/)).toBeInTheDocument();
+    expect(screen.getByText(/冲突时以个人档案为准/)).toBeInTheDocument();
+  });
+});
+
 describe("QaLibraryCard —— 开关与检索参数", () => {
   it("启用题库检索开关 patch qaLibraryEnabled", () => {
     const { patch } = renderCard();

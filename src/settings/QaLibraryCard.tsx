@@ -29,11 +29,11 @@ type Props = {
 };
 
 /**
- * 面试题库（QA 库）管理卡片：导入 → 切块数展示 → 保存 → 检索预览 → 检索参数。
+ * 面试题库（通用参考答案）管理卡片：导入 → 切块数展示 → 保存 → 检索预览 → 检索参数。
  *
- * ## 与档案（ProfileCard）的关系
+ * ## 与个人档案（ProfileCard）的关系
  *
- * 两套 RAG 入口分层不合并：档案走 LLM 整理，题库是**确定性规则解析**（无 LLM、
+ * 两套 RAG 入口分层不合并：个人档案走 LLM 整理，题库是**确定性规则解析**（无 LLM、
  * 零成本、无编造风险）。装配时按「prompt_header → QA 常驻段 → 相关经历 →
  * 参考问答」分层拼接（见 `Settings::system_prompt_for` 三态注入）。
  *
@@ -162,11 +162,14 @@ export default function QaLibraryCard({ form, patch }: Props) {
   return (
     <section className="settings-block">
       <div className="field-group">
-        <p className="field-group-title">面试题库（QA 库，可选）</p>
+        <p className="field-group-title">面试题库（通用参考答案，可选）</p>
         <p className="muted small">
-          导入一份面试题文档，按「一问一答 = 一个检索块」确定性切块（无模型环节，
-          零成本、无编造风险）。提问时按关键词检索相关问答注入提示词，首字更快；
-          档案为空时题库检索还能替代「简历 / 项目资料整段发送」的全量注入。
+          这里导入的是「题目 + 参考答案」文档（通用题库），不是你的个人资料；
+          你的简历与项目请在上面的「简历与项目资料」里整理成个人档案。两者可同时启用：
+          个人档案提供你的经历事实，题库提供通用答法参考（冲突时以个人档案为准）。
+          导入后按「一问一答 = 一个检索块」确定性切块（无模型环节，零成本、
+          无编造风险）。提问时按关键词检索相关问答注入提示词，首字更快；
+          个人档案为空时题库检索还能替代「简历 / 项目资料整段发送」的全量注入。
           未启用或库为空时不注入任何 QA 段，行为与不装题库完全一致。
         </p>
 
@@ -187,8 +190,8 @@ export default function QaLibraryCard({ form, patch }: Props) {
           </label>
           {form.qaLibraryEnabled && (
             <p className="muted small">
-              启用后：有档案时按「常驻要点 → 相关经历 → 参考问答」分层注入；没有
-              档案时只发题库检索段（绕开全量注入，首字延迟收益最大）。
+              启用后：有个人档案时按「常驻要点 → 相关经历 → 参考问答」分层注入；
+              没有个人档案时只发题库检索段（绕开全量注入，首字延迟收益最大）。
             </p>
           )}
           {form.qaLibraryPath && (

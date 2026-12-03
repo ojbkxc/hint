@@ -7,7 +7,8 @@ const backend = vi.hoisted(() => {
   const calls: Array<{ command: string; args: unknown }> = [];
   const state: {
     importText: (path: string) => unknown;
-  } = { importText: () => "" };
+    organizeProfile: () => unknown;
+  } = { importText: () => "", organizeProfile: () => null };
   return { calls, state };
 });
 
@@ -23,6 +24,9 @@ vi.mock("@tauri-apps/api/core", () => ({
       return Promise.resolve().then(() =>
         backend.state.importText((args as { path: string }).path),
       );
+    }
+    if (command === "organize_profile") {
+      return Promise.resolve().then(() => backend.state.organizeProfile());
     }
     return Promise.resolve(null);
   }),
@@ -55,9 +59,14 @@ function importCalls() {
   return backend.calls.filter((call) => call.command === "import_document_text");
 }
 
+function organizeCalls() {
+  return backend.calls.filter((call) => call.command === "organize_profile");
+}
+
 beforeEach(() => {
   backend.calls.length = 0;
   backend.state.importText = () => "";
+  backend.state.organizeProfile = () => null;
   dialog.state.nextSelection = null;
 });
 
@@ -560,5 +569,191 @@ describe("isProfileStale 判据", () => {
   it("资料修改时间未知（0 / 负数）→ 不算过期，不误报", () => {
     expect(isProfileStale(1_000, 0)).toBe(false);
     expect(isProfileStale(1_000, -5)).toBe(false);
+  });
+});
+
+describe("ProfileCard —— 「个人档案」改名与文案", () => {
+  it("区块标题改为「个人档案（整理，可选）」，旧标题不再出现", () => {
+    renderCard();
+    expect(screen.getByText("个人档案（整理，可选）")).toBeInTheDocument();
+    expect(screen.queryByText("面试档案（整理，可选）")).not.toBeInTheDocument();
+  });
+
+  it("说明讲清「事实清单（不是题库）」与两条发送路径", () => {
+    renderCard();
+    expect(
+      screen.getByText(/把简历 \/ 项目资料整理成关于你的事实清单（不是题库）/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/不整理则按上面「简历 \/ 项目资料」整段发送/),
+    ).toBeInTheDocument();
+  });
+
+  it("项目资料字段说明补充「简历里已包含项目经历时，这里可以留空」", () => {
+    renderCard();
+    expect(
+      screen.getByText(/简历里已包含项目经历时，这里可以留空/),
+    ).toBeInTheDocument();
+  });
+
+  it("有档案时在事实列表上方提示「已使用档案作答」", () => {
+    renderCard(
+      makeForm({
+        profile: {
+          organizedAt: 1,
+          sources: ["简历.md"],
+          facts: [{ kind: "basics", text: "李四 3年测试", tags: [] }],
+        },
+      }),
+    );
+    expect(
+      screen.getByText(
+        "已使用档案作答：上面的简历 / 项目资料不再整段发送，仅作为重新整理的材料。",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("没有档案时不显示「已使用档案作答」提示", () => {
+    renderCard(makeForm({ profile: null }));
+    expect(screen.queryByText(/已使用档案作答/)).not.toBeInTheDocument();
+  });
+});
+
+describe("ProfileCard —— 用当前资料整理", () => {
+  const organized: Settings["profile"] = {
+    organizedAt: 1,
+    sources: ["简历", "项目资料"],
+    facts: [
+      { kind: "basics", text: "张三 5年测试开发", tags: ["张三"] },
+      { kind: "project", text: "[P1] 自动化平台", tags: ["自动化"] },
+    ],
+  };
+
+  it("「用当前资料整理」与原「选择文档并整理」两个入口并存", () => {
+    renderCard(makeForm({ resume: "五年后端" }));
+    expect(
+      screen.getByRole("button", { name: "用当前资料整理" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "选择文档并整理" }),
+    ).toBeInTheDocument();
+  });
+
+  it("两个文本框都空时「用当前资料整理」禁用；选文件入口不依赖表单内容", () => {
+    renderCard(makeForm());
+    expect(screen.getByRole("button", { name: "用当前资料整理" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "选择文档并整理" })).toBeEnabled();
+  });
+
+  it("纯空白也算空：trim 后无内容即禁用", () => {
+    renderCard(makeForm({ resume: "   ", projects: " \n\t " }));
+    expect(screen.getByRole("button", { name: "用当前资料整理" })).toBeDisabled();
+  });
+
+  it("只填一侧（trim 后有内容）即可启用", () => {
+    renderCard(makeForm({ projects: "订单系统" }));
+    expect(screen.getByRole("button", { name: "用当前资料整理" })).toBeEnabled();
+  });
+
+  it("点击后 organize_profile 收到 documents=[] 与两侧 inlineDocuments，且不开文件对话框", async () => {
+    const user = userEvent.setup();
+    backend.state.organizeProfile = () => organized;
+    const { patchLast } = renderCard(
+      makeForm({ resume: "五年后端经验", projects: "订单系统重构" }),
+    );
+    // 走内联文本路径：不该弹文件选择对话框。open 的 mock 历史跨用例累积，
+    // 先清掉再用「本用例内零调用」断言。
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const mockedOpen = vi.mocked(open);
+    mockedOpen.mockClear();
+
+    await user.click(screen.getByRole("button", { name: "用当前资料整理" }));
+
+    await waitFor(() => {
+      expect(organizeCalls()).toHaveLength(1);
+    });
+    expect(organizeCalls()[0].args).toEqual({
+      documents: [],
+      inlineDocuments: [
+        { name: "简历", text: "五年后端经验" },
+        { name: "项目资料", text: "订单系统重构" },
+      ],
+    });
+    expect(mockedOpen).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(patchLast()).toEqual({ profile: organized });
+    });
+    expect(
+      screen.getByText(/已整理出 2 条事实。记得点底部「保存全部配置」写入磁盘。/),
+    ).toBeInTheDocument();
+  });
+
+  it("只填一侧时 inlineDocuments 只带非空那一项（空白一侧被过滤）", async () => {
+    const user = userEvent.setup();
+    backend.state.organizeProfile = () => organized;
+    renderCard(makeForm({ resume: "五年后端经验", projects: "   " }));
+
+    await user.click(screen.getByRole("button", { name: "用当前资料整理" }));
+
+    await waitFor(() => {
+      expect(organizeCalls()).toHaveLength(1);
+    });
+    expect(organizeCalls()[0].args).toEqual({
+      documents: [],
+      inlineDocuments: [{ name: "简历", text: "五年后端经验" }],
+    });
+  });
+
+  it("模型没返回可解析事实时提示失败，不 patch", async () => {
+    const user = userEvent.setup();
+    backend.state.organizeProfile = () => null;
+    const { patch } = renderCard(makeForm({ resume: "五年" }));
+
+    await user.click(screen.getByRole("button", { name: "用当前资料整理" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("整理失败：模型没有返回可解析的事实。"),
+      ).toBeInTheDocument();
+    });
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("organize_profile 被拒绝（如 Key 未保存）时提示带「整理失败：」前缀", async () => {
+    const user = userEvent.setup();
+    backend.state.organizeProfile = () => Promise.reject("请先保存配置");
+    const { patch } = renderCard(makeForm({ resume: "五年" }));
+
+    await user.click(screen.getByRole("button", { name: "用当前资料整理" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("整理失败：请先保存配置")).toBeInTheDocument();
+    });
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("整理期间两个入口都禁用、只有正在跑的显示「整理中…」，结束后恢复", async () => {
+    const user = userEvent.setup();
+    let release!: (value: unknown) => void;
+    backend.state.organizeProfile = () =>
+      new Promise((resolve) => {
+        release = resolve;
+      });
+    renderCard(makeForm({ resume: "五年" }));
+
+    await user.click(screen.getByRole("button", { name: "用当前资料整理" }));
+    // 正在跑的是「用当前资料整理」：它变成「整理中…」并禁用。
+    expect(screen.getByRole("button", { name: "整理中…" })).toBeDisabled();
+    // 另一个入口「选择文档并整理」保持原文案、同样禁用（防并行整理）。
+    expect(
+      screen.getByRole("button", { name: "选择文档并整理" }),
+    ).toBeDisabled();
+
+    release(organized);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "用当前资料整理" }),
+      ).toBeEnabled();
+    });
   });
 });

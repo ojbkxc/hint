@@ -884,8 +884,8 @@ impl Settings {
     /// 3. **两者皆空** → 现有全量注入（[`system_prompt`]，**不变**，兜底）。
     ///
     /// 注入顺序（状态①）：prompt_header → QA 常驻段（≈360 字，头部整理原则 +
-    /// 检查清单，固定注入不检索）→ 相关经历 → 参考问答。实时场景补充的位置不动，
-    /// 仍由 `pipeline::build_system_prompt` 在末尾追加。
+    /// 检查清单，固定注入不检索）→ 相关经历 → 档案优先说明 → 参考问答。
+    /// 实时场景补充的位置不动，仍由 `pipeline::build_system_prompt` 在末尾追加。
     ///
     /// **行为零变化**：QA 库未启用、路径为空、或库文件缺失/损坏/为空时，QA 段
     /// 整段跳过，输出与升级前逐字节一致（状态①b 就是原来的两态路径）。
@@ -894,7 +894,8 @@ impl Settings {
         let qa = self.qa_index_for_prompt();
 
         match (profile, qa) {
-            // ① profile 非空：header + QA 常驻段 + 相关经历 + 参考问答（分层拼接）。
+            // ① profile 非空：header + QA 常驻段 + 相关经历 + 档案优先说明 +
+            // 参考问答（分层拼接）。
             (Some(profile), Some(qa)) => {
                 let qa_result = qa.retrieve_with_min_score(
                     question,
@@ -905,6 +906,13 @@ impl Settings {
                 let mut prompt = self.prompt_header(self.style_clause());
                 prompt.push_str(&qa_always_section(&qa_result));
                 prompt.push_str(&profile.retrieve(question).to_prompt());
+                // QA 命中段之前先声明优先级：题库答案是通用答法，个人档案是用户
+                // 自己的事实——没有这句，模型可能照搬题库里的模板答案把真实经历
+                // 顶掉（个人档案与题库同时启用时的冲突场景）。0 命中时不注入，
+                // 避免对不存在的东西表态。
+                if !qa_result.matched.is_empty() {
+                    prompt.push_str(&qa_profile_priority_note());
+                }
                 prompt.push_str(&qa_matched_section(&qa_result));
                 prompt
             }
@@ -972,6 +980,18 @@ fn qa_always_section(retrieval: &crate::qa_index::QaRetrieval) -> String {
     } else {
         format!("\n面试常备要点：\n{}\n", retrieval.always)
     }
+}
+
+/// 档案优先说明（状态①、QA 有命中时注入在参考问答段之前）。
+///
+/// ## 为什么需要
+///
+/// 「个人档案」与「面试题库」同时启用时，题库命中段给的是**通用参考答案**，
+/// 档案段给的是**用户自己的事实**（真实项目、真实年限）。两者的措辞可能直接
+/// 冲突（题库的模板答案说「主导」，档案事实是「参与」）——不事先声明优先级，
+/// 模型会自行取舍，用户反馈里正是这种「答案像模板不像我」的情况。
+fn qa_profile_priority_note() -> String {
+    "\n参考问答只是通用答法；与个人档案事实冲突时，以个人档案为准。\n".to_string()
 }
 
 /// QA 命中段（参考问答）：有命中才注入，0 命中返回空串（整段跳过，让模型按
@@ -1907,6 +1927,100 @@ mod tests {
         assert!(find("面试常备要点") < find("候选人档案"));
         assert!(find("候选人档案") < find("相关经历"));
         assert!(find("相关经历") < find("参考问答"));
+    }
+
+    /// 状态①、QA 有命中时注入「档案优先」说明，且位于参考问答段**之前**。
+    ///
+    /// 个人档案与题库同时启用时，题库命中的是通用参考答案、档案是用户自己的
+    /// 事实，两者措辞可能直接冲突（模板说「主导」、档案写「参与」）。说明必须
+    /// 在参考问答之前——写在后面等于让模型先读完通用答案才看到裁决规则。
+    #[test]
+    fn profile_and_qa_injects_priority_note_before_matched_section() {
+        use crate::profile::{Fact, FactKind, Profile};
+
+        let path = write_qa_index_file(&golden_qa_library());
+        let settings = Settings {
+            resume: "我的简历".into(),
+            profile: Some(Profile {
+                organized_at: 1,
+                sources: vec![],
+                facts: vec![Fact::new(FactKind::Basics, "张三 5年测试开发", vec![])],
+            }),
+            qa_library_enabled: true,
+            qa_library_path: path.to_string_lossy().to_string(),
+            ..Settings::default()
+        };
+
+        let prompt = settings.system_prompt_for("接口测试的流程");
+        assert!(
+            prompt.contains("参考问答"),
+            "前置：该问题应命中 QA，否则测不到优先级注入"
+        );
+        assert!(
+            prompt.contains("参考问答只是通用答法；与个人档案事实冲突时，以个人档案为准。"),
+            "QA 命中时应注入档案优先说明：{prompt}"
+        );
+        // 说明在命中段之前（「参考问答：」带冒号是命中段标题，优先级说明
+        // 用的是「参考问答只是」，两者不混淆）。
+        let note = prompt.find("参考问答只是").expect("应含优先级说明");
+        let matched = prompt.find("参考问答：").expect("应含命中段标题");
+        assert!(note < matched, "优先级说明应位于参考问答段之前");
+    }
+
+    /// 状态①b（无 QA 库）：没有参考问答就没有冲突面，不注入优先级说明。
+    #[test]
+    fn profile_without_qa_skips_priority_note() {
+        use crate::profile::{Fact, FactKind, Profile};
+
+        let settings = Settings {
+            resume: "我的简历".into(),
+            profile: Some(Profile {
+                organized_at: 1,
+                sources: vec![],
+                facts: vec![Fact::new(FactKind::Basics, "张三 5年测试开发", vec![])],
+            }),
+            ..Settings::default()
+        };
+        let prompt = settings.system_prompt_for("接口测试的流程");
+        assert!(
+            !prompt.contains("以个人档案为准"),
+            "无 QA 库时不应注入档案优先说明：{prompt}"
+        );
+    }
+
+    /// 状态①、QA 启用但 0 命中：没有参考问答段，优先级说明同样不注入
+    /// （对不存在的东西提前表态只会徒增 token）。
+    #[test]
+    fn profile_and_qa_zero_matched_skips_priority_note() {
+        use crate::profile::{Fact, FactKind, Profile};
+
+        let path = write_qa_index_file(&golden_qa_library());
+        let settings = Settings {
+            resume: "我的简历".into(),
+            profile: Some(Profile {
+                organized_at: 1,
+                sources: vec![],
+                facts: vec![Fact::new(FactKind::Basics, "张三 5年测试开发", vec![])],
+            }),
+            qa_library_enabled: true,
+            qa_library_path: path.to_string_lossy().to_string(),
+            ..Settings::default()
+        };
+
+        // 生僻字问题：分词后所有词的 df 都是 0，零命中（题库是软件测试语料）。
+        let prompt = settings.system_prompt_for("犇骉羴鑫森淼焱垚");
+        assert!(
+            !prompt.contains("参考问答："),
+            "前置：生僻字问题不应命中 QA：{prompt}"
+        );
+        assert!(
+            !prompt.contains("以个人档案为准"),
+            "0 命中时不应注入优先级说明：{prompt}"
+        );
+        assert!(
+            prompt.contains("面试常备要点"),
+            "前置：QA 库应已生效（常驻段在）：{prompt}"
+        );
     }
 
     /// 状态①：QA 命中段按配置预算截断（预览与实际发送同口径）。

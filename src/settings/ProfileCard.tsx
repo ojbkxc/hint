@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { describeError, isTauri, safeInvoke } from "../lib/tauri";
+import type { InvokeResult } from "../lib/tauri";
 import type { ProfileFact, ProfileRetrieval, Settings } from "./types";
 import { deriveStatusTone, statusToneClass } from "./statusTone";
 
@@ -98,7 +99,12 @@ export function isProfileStale(
 export default function ProfileCard({ form, patch }: Props) {
   const [importing, setImporting] = useState<ImportField | "">("");
   const [status, setStatus] = useState("");
-  const [organizing, setOrganizing] = useState(false);
+  /**
+   * 正在跑的整理入口："" = 没在整理。要区分入口而不是共用一个布尔：共用会让
+   * 「用当前资料整理」和「选择文档并整理」同时显示「整理中…」，用户分不清
+   * 哪个在跑；区分后只有正在跑的那个变文案，另一个保持原文案、只禁用。
+   */
+  const [organizing, setOrganizing] = useState<"" | "form" | "files">("");
   const [organizeStatus, setOrganizeStatus] = useState("");
   /**
    * 正在编辑的事实（按对象引用定位，不用下标）。
@@ -206,18 +212,38 @@ export default function ProfileCard({ form, patch }: Props) {
   }
 
   /**
+   * 两个整理入口（选文档 / 用当前资料）共用的结果处理：失败与空档案都给出
+   * 明确提示；成功则 patch 进表单，并提醒「保存全部配置」才落盘。
+   */
+  function applyOrganizeResult(result: InvokeResult<Settings["profile"]>): void {
+    if (!result.ok) {
+      setOrganizeStatus(`整理失败：${result.error}`);
+      return;
+    }
+    const profile = result.data;
+    if (!profile || !Array.isArray(profile.facts) || profile.facts.length === 0) {
+      setOrganizeStatus("整理失败：模型没有返回可解析的事实。");
+      return;
+    }
+    patch({ profile });
+    setOrganizeStatus(
+      `已整理出 ${profile.facts.length} 条事实。记得点底部「保存全部配置」写入磁盘。`,
+    );
+  }
+
+  /**
    * 选多份文档 → 交给后端整理成事实列表。
    *
-   * 把 `form.form`（当前表单，可能还没保存）一起传过去：用户常常是「刚粘完 Key
-   * 就想整理」，此时配置还没落盘，用已保存的旧配置会连不上接口。后端 `organize_profile`
-   * 与 `test_llm` 同一套「表单优先」处理。
+   * 只传文档路径，配置与 Key 用**已保存**的：整理是一次性离线动作，不追求
+   * 「表单里刚粘的 Key 立刻可用」——那需要额外把 apiKey 透到这一层。Key 没
+   * 保存时后端会明确提示「请先保存」而不是静默失败。
    */
   async function organize() {
     if (!isTauri()) {
       setOrganizeStatus("纯浏览器预览无法打开文件对话框；安装版可直接整理。");
       return;
     }
-    setOrganizing(true);
+    setOrganizing("files");
     setOrganizeStatus("");
     try {
       const selected = await open({
@@ -235,29 +261,47 @@ export default function ProfileCard({ form, patch }: Props) {
       if (paths.length === 0) return;
 
       setOrganizeStatus(`正在整理 ${paths.length} 份文档…（模型调用，可能需要几十秒）`);
-      // 只传文档，配置与 Key 用**已保存**的：整理是一次性离线动作，不追求
-      // 「表单里刚粘的 Key 立刻可用」——那需要额外把 apiKey 透到这一层。
-      // Key 没保存时后端会明确提示「请先保存」而不是静默失败。
-      const result = await safeInvoke<Settings["profile"]>("organize_profile", {
-        documents: paths,
-      });
-      if (!result.ok) {
-        setOrganizeStatus(`整理失败：${result.error}`);
-        return;
-      }
-      const profile = result.data;
-      if (!profile || !Array.isArray(profile.facts) || profile.facts.length === 0) {
-        setOrganizeStatus("整理失败：模型没有返回可解析的事实。");
-        return;
-      }
-      patch({ profile });
-      setOrganizeStatus(
-        `已整理出 ${profile.facts.length} 条事实。记得点底部「保存全部配置」写入磁盘。`,
+      applyOrganizeResult(
+        await safeInvoke<Settings["profile"]>("organize_profile", {
+          documents: paths,
+        }),
       );
     } catch (error) {
       setOrganizeStatus(`整理失败：${describeError(error)}`);
     } finally {
-      setOrganizing(false);
+      setOrganizing("");
+    }
+  }
+
+  /**
+   * 用表单里已填的简历 / 项目资料直接整理（不开文件对话框）。
+   *
+   * 「整理还得先选文件」是道多余的门槛：资料就在上面的两个文本框里。这里把它们
+   * 作为 `inlineDocuments` 传给同一个 `organize_profile`，`documents` 传空数组
+   * ——后端两条路径（选文件 / 内联文本）共用同一套整理逻辑。
+   *
+   * 空白文本框不传（trim 后无内容即剔除）：空材料没有整理价值，还会让模型以为
+   * 用户交了白卷。两个文本框都空时按钮已按同一口径禁用，这里是双保险。
+   */
+  async function organizeFromForm() {
+    const inlineDocuments = [
+      { name: "简历", text: form.resume },
+      { name: "项目资料", text: form.projects },
+    ].filter((doc) => doc.text.trim().length > 0);
+    if (inlineDocuments.length === 0) return;
+    setOrganizing("form");
+    setOrganizeStatus("正在整理当前资料…（模型调用，可能需要几十秒）");
+    try {
+      applyOrganizeResult(
+        await safeInvoke<Settings["profile"]>("organize_profile", {
+          documents: [],
+          inlineDocuments,
+        }),
+      );
+    } catch (error) {
+      setOrganizeStatus(`整理失败：${describeError(error)}`);
+    } finally {
+      setOrganizing("");
     }
   }
 
@@ -307,6 +351,10 @@ export default function ProfileCard({ form, patch }: Props) {
     }
   }
 
+  /** 两个文本框里是否有可整理的材料（trim 后非空才算，与传给后端的过滤同口径）。 */
+  const hasInlineMaterials =
+    form.resume.trim() !== "" || form.projects.trim() !== "";
+
   return (
     <section className="settings-block">
       <div className="field-group">
@@ -340,7 +388,9 @@ export default function ProfileCard({ form, patch }: Props) {
         <p className="field-group-title">项目资料</p>
         <div className="field">
           <div className="field-head">
-            <span className="field-label">背景、技术栈、你负责的部分与量化结果</span>
+            <span className="field-label">
+              背景、技术栈、你负责的部分与量化结果；简历里已包含项目经历时，这里可以留空。
+            </span>
             <button
               type="button"
               className="ghost mini-import"
@@ -369,26 +419,33 @@ export default function ProfileCard({ form, patch }: Props) {
         </p>
       </div>
 
-      {/* 整理：把多份文档压成可检索的紧凑档案。
+      {/* 整理：把简历 / 项目资料（或另选文档）压成可检索的紧凑档案。
           为什么值得单独一步——见 docs：不整理时简历+项目各最多 25000 字每次请求
           全量发送，中文两万五千字约 18–25k tokens，首字延迟与 prompt 长度近似成正比。
           整理之后每轮只发常驻段 + 命中片段（约 2600 字）。 */}
       <div className="field-group">
-        <p className="field-group-title">面试档案（整理，可选）</p>
+        <p className="field-group-title">个人档案（整理，可选）</p>
         <p className="muted small">
-          选多份资料（简历、项目文档、复盘笔记…），让模型压成一份紧凑档案。之后提问时
-          只按问题检索相关片段发送，首字更快；不整理则仍按上面「简历 / 项目资料」整段
-          发送（较慢但不用额外操作）。
+          把简历 / 项目资料整理成关于你的事实清单（不是题库）。整理后提问只按问题检索相关几条发送，首字更快；不整理则按上面「简历 / 项目资料」整段发送。
         </p>
 
         <div className="profile-organize-row">
+          {/* 主入口：不选文件，直接整理上面两个文本框里的内容。 */}
+          <button
+            type="button"
+            className="primary"
+            onClick={() => void organizeFromForm()}
+            disabled={organizing !== "" || !hasInlineMaterials}
+          >
+            {organizing === "form" ? "整理中…" : "用当前资料整理"}
+          </button>
           <button
             type="button"
             className="primary"
             onClick={() => void organize()}
-            disabled={organizing}
+            disabled={organizing !== ""}
           >
-            {organizing ? "整理中…" : "选择文档并整理"}
+            {organizing === "files" ? "整理中…" : "选择文档并整理"}
           </button>
           {form.profile && (
             <button
@@ -398,7 +455,7 @@ export default function ProfileCard({ form, patch }: Props) {
                 patch({ profile: null });
                 setOrganizeStatus("已清除档案；之后按「简历 / 项目资料」整段发送。");
               }}
-              disabled={organizing}
+              disabled={organizing !== ""}
             >
               清除档案
             </button>
@@ -429,9 +486,15 @@ export default function ProfileCard({ form, patch }: Props) {
             {isProfileStale(form.profile.organizedAt, form.materialsChangedAt) && (
               <p className="status-warning small">
                 简历 / 项目资料在整理之后改过，当前档案还是旧内容——答案会基于过期
-                资料作答。建议点上方「选择文档并整理」重新整理一次。
+                资料作答。建议点上方「用当前资料整理」重新整理一次。
               </p>
             )}
+            {/* 档案生效后发送路径就变了：上面填的资料不再整段进 prompt，只是
+                重新整理的材料。这句放在事实列表上方——用户最常在这里疑惑
+                「上面的简历 / 项目资料还有没有用」。 */}
+            <p className="muted small">
+              已使用档案作答：上面的简历 / 项目资料不再整段发送，仅作为重新整理的材料。
+            </p>
             <ul className="profile-fact-list">
               {form.profile.facts.map((fact, index) => (
                 <li key={factKey(fact)}>
