@@ -6,6 +6,7 @@ import ModelDownloadCard from "./settings/ModelDownloadCard";
 import ProfileCard from "./settings/ProfileCard";
 import QaLibraryCard from "./settings/QaLibraryCard";
 import SessionCard, { SESSION_STATE_LABEL } from "./settings/SessionCard";
+import LicenseCard from "./settings/LicenseCard";
 import { useModelManager } from "./settings/useModelManager";
 import { useSessionControl } from "./settings/useSessionControl";
 import { useSettingsForm } from "./settings/useSettingsForm";
@@ -197,6 +198,7 @@ const SaveSection = memo(function SaveSection({
         </p>
       </div>
       <VersionCard />
+      <LicenseCard />
       <div className="field-group">
         <p className="field-group-title">环境自检</p>
         <p className="muted small">

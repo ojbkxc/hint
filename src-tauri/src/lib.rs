@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+use hint_core::license::LicenseManager;
 use hint_core::session::LifecycleQueue;
 use hint_core::settings::Settings;
 use hint_store::Store;
@@ -97,6 +98,13 @@ pub(crate) struct AppState {
     pub(crate) store: Mutex<Store>,
     /// 语音模型管理器（内部状态全 `Arc` 共享，可克隆）。
     pub(crate) model: ModelManager,
+    /// 激活管理器：本地状态在 `<data_dir>/license.json`。
+    ///
+    /// 内部自带 `Mutex` 且 `Send + Sync`（`LicenseManager::is_usable` /
+    /// `status` 可高频调用，`status` 会顺带推进 `last_seen_clock` 防回拨）。
+    /// 放 `Arc` 是为了门禁函数能经由 `app.state::<AppState>()` 直接共享，
+    /// 不必把 AppState 本身克隆进线程。
+    pub(crate) license: Arc<LicenseManager>,
     /// 正在运行的会话。
     pub(crate) session: Mutex<Option<RunningSession>>,
     /// 模型下载的取消标志；`None` 表示没有进行中的下载。
@@ -659,6 +667,9 @@ impl AppState {
             overlay_bounds_sleeper: Arc::new(AtomicBool::new(false)),
             store: Mutex::new(store),
             model: ModelManager::new(model_root(data_dir)),
+            // 构造只读本地状态文件、不联网不阻塞；损坏文件会备份为 .bad 并按
+            // 未激活处理（首次运行的正常形态），失败也不阻断启动。
+            license: Arc::new(LicenseManager::new(data_dir)),
             session: Mutex::new(None),
             prepare_cancel: Mutex::new(None),
             dispatch_done: Mutex::new(None),
@@ -1001,6 +1012,12 @@ pub fn run() {
             commands::qa_retrieve_preview,
             commands::fetch_models,
             commands::import_document_text,
+            commands::get_license_status,
+            commands::activate_license,
+            commands::start_license_trial,
+            commands::verify_license_now,
+            commands::restore_license,
+            commands::get_device_id,
             commands::start_session,
             commands::stop_session,
             commands::list_sessions,
@@ -1154,7 +1171,20 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "settings" => show_main(app),
             "overlay" => toggle_overlay(app),
-            "session-start" => session::spawn_start(app),
+            "session-start" => {
+                // 与命令层 / 热键共用同一道激活门禁。失败口径对齐
+                // `session::spawn_start`：确实没有会话时才发 status=error，
+                // 否则只发 notice——status=error 会把前端的「结束面试」按钮禁掉。
+                if let Err(message) = commands::ensure_license_usable(app) {
+                    if session::is_running(app) {
+                        session::emit_notice(app, "error", message);
+                    } else {
+                        session::emit_status(app, "error", message);
+                    }
+                } else {
+                    session::spawn_start(app);
+                }
+            }
             "session-stop" => session::spawn_stop(app),
             "quit" => app.exit(0),
             _ => {}
@@ -1205,7 +1235,16 @@ fn handle_pressed_shortcut(app: &tauri::AppHandle, shortcut: Shortcut) {
     } else if shortcut == combo(Code::KeyR) {
         // 与设置页/命令层的切换一致：方向在生命周期队列锁内决定，
         // 启动中再按一次会排队停止，而不是被合并成一个无效的 Start。
-        session::spawn_toggle(app);
+        //
+        // 激活门禁只拦「会开始新会话」的方向：会话运行中按 R 是结束请求，
+        // 必须永远放行——到期后用户仍要能结束手上的会话。
+        if commands::toggle_needs_license_gate(session::is_running(app))
+            && let Err(message) = commands::ensure_license_usable(app)
+        {
+            session::emit_status(app, "error", message);
+        } else {
+            session::spawn_toggle(app);
+        }
     } else if shortcut == combo(Code::KeyS) {
         // M5 起截图问答已接通：热键直接拉起截图选区窗口（与设置页/托盘走
         // 同一个命令），失败只提示不弹窗。

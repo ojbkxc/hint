@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import ReactDOM from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import CaptureOverlay from "./CaptureOverlay";
+import ActivationGate from "./ActivationGate";
 import ErrorBoundary from "./ErrorBoundary";
 import Dashboard from "./Dashboard";
 import Overlay from "./Overlay";
@@ -47,14 +48,18 @@ function Root() {
 }
 
 /**
- * 主窗口：先过一道更新闸门，再进设置页。
+ * 主窗口：先过更新闸门，再过激活门禁，最后进设置页。
  *
  * 更新检查失败时 `UpdateGate` 会直接调到 `onDone`，所以正常情况下用户几乎看不到
- * 这个遮罩——只有真发现新版本时才会停留。
+ * 那个遮罩——只有真发现新版本时才会停留。授权门禁则在状态不可用时一直停留，
+ * 必须先激活或试用才能进入设置页（顺序如此：先保证跑的是最新版，再校验授权，
+ * 避免用户在旧版上激活后又被强制更新打断）。
  */
 function MainWindow() {
-  const [ready, setReady] = useState(false);
-  if (!ready) return <UpdateGate onDone={() => setReady(true)} />;
+  const [updateReady, setUpdateReady] = useState(false);
+  const [activationReady, setActivationReady] = useState(false);
+  if (!updateReady) return <UpdateGate onDone={() => setUpdateReady(true)} />;
+  if (!activationReady) return <ActivationGate onDone={() => setActivationReady(true)} />;
   return <Dashboard />;
 }
 

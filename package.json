@@ -1,7 +1,7 @@
 {
   "name": "hint",
   "private": true,
-  "version": "1.1.127",
+  "version": "1.2.0",
   "type": "module",
   "engines": {
     "node": ">=22.12"
@@ -12,6 +12,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",
+    "test:server": "node --test \"server/activation/**/*.test.mjs\"",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "lint": "eslint .",

@@ -3273,3 +3273,133 @@ button.mini.ghost {
     scroll-behavior: auto !important;
   }
 }
+
+/* ---------- 激活门禁（启动时强制授权） ---------- */
+
+/* 仿 .update-gate：全屏居中卡片。区别是它可能长期停留——用户得输入
+   激活码或开试用，所以内容左对齐、宽度略大。 */
+.activation-gate {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+  z-index: 9999;
+}
+
+.activation-card {
+  width: 100%;
+  max-width: 440px;
+  padding: 28px 32px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.08);
+}
+
+.activation-card h1 {
+  margin: 0 0 6px;
+  font-size: 18px;
+  font-weight: 650;
+  color: var(--text);
+  text-align: center;
+}
+
+.activation-sub {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.activation-message {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+/* 设备码行：激活码与设备绑定，用户要把这串发给销售/客服。 */
+.activation-device {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-sunken);
+}
+
+.activation-device-label {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.activation-device-code {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text);
+  letter-spacing: 0.04em;
+  overflow-wrap: anywhere;
+}
+
+.activation-input-row {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.activation-input-row .form-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.activation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* 错误条：命令返回的中文错误原样上屏。 */
+.activation-error {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--danger-text);
+  word-break: break-word;
+}
+
+/* ---------- 设置页「授权与激活」卡片 ---------- */
+
+/* 设备码 + 复制按钮同排：等宽码占据剩余宽度，复制按钮不换行。 */
+.license-device-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.license-device-row .settings-mono {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.license-code-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 280px;
+}
+
+.license-error {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--danger-text);
+  word-break: break-word;
+}

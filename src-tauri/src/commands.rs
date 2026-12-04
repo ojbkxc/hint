@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use hint_core::license::LicenseStatus;
 use hint_core::session::LifecycleDir;
 use hint_core::{
     llm, secret,
@@ -1099,6 +1100,99 @@ pub async fn import_document_text(path: String) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
+// 激活（license）
+// ---------------------------------------------------------------------------
+
+/// 未激活/已到期时拒绝启动面试的统一文案。
+///
+/// 命令层、托盘「开始面试」、Ctrl+Shift+R 三条入口共用同一句：用户从哪条
+/// 入口触发，看到的都是同一个指引（去主窗口输入激活码）。
+pub(crate) const LICENSE_GATE_MESSAGE: &str =
+    "软件未激活或已到期：请在主窗口输入激活码后再开始面试。";
+
+/// 启动面试的激活门禁（命令层 / 托盘 / 热键共用）。
+///
+/// 判定交给 `LicenseManager::is_usable()`（只认 trial / active：
+/// unactivated、expired、invalid、network_required 一律拒绝），这里**不重复**
+/// 状态名清单——两处各写一套判据是最容易漂的形态。
+pub(crate) fn ensure_license_usable(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if state.license.is_usable() {
+        return Ok(());
+    }
+    tracing::warn!("激活门禁：当前授权不可用，已拒绝启动面试");
+    Err(LICENSE_GATE_MESSAGE.to_string())
+}
+
+/// Ctrl+Shift+R 切换时是否需要先过激活门禁：只有会话**没在跑**（这次按下
+/// 会开始新会话）才查授权；会话运行中按 R 是结束请求，必须永远放行。
+///
+/// 抽成纯函数钉方向语义：写反（运行中才查）的后果是到期用户按 R 想结束却
+/// 被门禁拦下，会话停在运行态——想停停不掉、想开开不了。
+pub(crate) fn toggle_needs_license_gate(running: bool) -> bool {
+    !running
+}
+
+/// 当前激活状态快照（含离线宽限、时钟回拨判定；camelCase 直出前端）。
+#[tauri::command(async)]
+pub fn get_license_status(state: State<'_, AppState>) -> Result<LicenseStatus, String> {
+    Ok(state.license.status())
+}
+
+/// 用激活码兑换授权（联网，10s 超时；失败文案在 `LicenseError` 里已是中文）。
+#[tauri::command]
+pub async fn activate_license(
+    state: State<'_, AppState>,
+    code: String,
+) -> Result<LicenseStatus, String> {
+    state
+        .license
+        .activate(&code)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 开始试用（联网，一设备一次）。
+#[tauri::command]
+pub async fn start_license_trial(state: State<'_, AppState>) -> Result<LicenseStatus, String> {
+    state
+        .license
+        .start_trial()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 立即联网校验（`network_required` 状态的恢复入口）。
+#[tauri::command]
+pub async fn verify_license_now(state: State<'_, AppState>) -> Result<LicenseStatus, String> {
+    state
+        .license
+        .verify_now()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 重装恢复：本机没有本地凭证时（`unactivated` / `invalid`），向前端提供
+/// 「问服务端这台设备是否已有权益」的通道（POST /api/device_status）。
+///
+/// 新设备会得到 `active:false` → 原样返回未激活（幂等、无副作用）；
+/// 重装/清过数据的老设备直接恢复为可用状态。网络失败只报错、本地状态不动。
+#[tauri::command]
+pub async fn restore_license(state: State<'_, AppState>) -> Result<LicenseStatus, String> {
+    state
+        .license
+        .restore()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 展示用设备码（XXXX-XXXX-XXXX-XXXX），激活页给用户复制给管理员。
+#[tauri::command]
+pub fn get_device_id(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state.license.device_id_display())
+}
+
+// ---------------------------------------------------------------------------
 // 会话
 // ---------------------------------------------------------------------------
 
@@ -1118,6 +1212,9 @@ pub async fn import_document_text(path: String) -> Result<String, String> {
 /// 想拿到真实 id 的调用方应当先查 `is_busy`，或接受 `0` 并回读当前会话。
 #[tauri::command]
 pub async fn start_session(app: AppHandle) -> Result<i64, String> {
+    // 激活门禁放在最前：未授权时直接拒绝、不进生命周期队列——否则会先
+    // 记一个「启动中」再失败，用户激活后还得等状态机清理完才能重试。
+    ensure_license_usable(&app)?;
     let task_app = app.clone();
     let id = tauri::async_runtime::spawn_blocking(move || {
         let (_, result) = session::submit_lifecycle(&task_app, LifecycleDir::Start);
@@ -2890,6 +2987,23 @@ mod tests {
         .expect("camelCase 字段应能解析");
         assert_eq!(parsed[0].name, "简历");
         assert_eq!(parsed[1].text, "项目内容");
+    }
+
+    /// 激活门禁在 Ctrl+Shift+R 切换上的方向语义：只有会话**没在跑**时才查授权。
+    ///
+    /// 写反（运行中才查）的后果：到期用户按 R 想**开始** → 门禁不拦，会话照常
+    /// 启动；而会话跑着时按 R 想**结束** → 反而去查授权、被拒后会话停在运行态，
+    /// 用户只能去点界面上的结束按钮兜底。两个方向都必须钉住。
+    #[test]
+    fn toggle_gate_applies_only_when_stopped() {
+        assert!(
+            toggle_needs_license_gate(false),
+            "空闲时按 R = 启动新会话，必须过激活门禁"
+        );
+        assert!(
+            !toggle_needs_license_gate(true),
+            "会话运行中按 R = 结束请求，即使授权已不可用也必须放行"
+        );
     }
 }
 

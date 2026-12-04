@@ -19,12 +19,23 @@ encoding_rs = "0.8"
 # 避免把整棵解码依赖一起拖进来。
 base64 = "0.22"
 jpeg-encoder = "0.6"
+# 激活模块（license）：设备码哈希 + Ed25519 验签（只验签，不要 rand/签名侧特性）。
+sha2 = "0.10"
+hex = "0.4"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 
-# BitBlt 抓屏只在 Windows 上有意义，非 Windows 构建不拉这棵树。
+# BitBlt 抓屏 / 卷序列号只在 Windows 上有意义，非 Windows 构建不拉这棵树。
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
+    "Win32_Security_Cryptography",
 ] }
+winreg = "0.56"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+tempfile = "3"

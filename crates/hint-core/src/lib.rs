@@ -3,6 +3,7 @@ pub mod capture;
 pub mod diagnostics;
 pub mod error;
 pub mod import;
+pub mod license;
 pub mod llm;
 pub mod pipeline;
 pub mod profile;
