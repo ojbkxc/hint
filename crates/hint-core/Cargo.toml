@@ -22,7 +22,7 @@ jpeg-encoder = "0.6"
 # 激活模块（license）：设备码哈希 + Ed25519 验签（只验签，不要 rand/签名侧特性）。
 sha2 = "0.10"
 hex = "0.4"
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"] }
 
 # BitBlt 抓屏 / 卷序列号只在 Windows 上有意义，非 Windows 构建不拉这棵树。
 [target.'cfg(windows)'.dependencies]
