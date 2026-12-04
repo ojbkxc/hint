@@ -22,7 +22,7 @@ ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
 thiserror = "2"
 tracing = "0.1"
 subtle = "2"
-getrandom = "0.3"
+getrandom = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
