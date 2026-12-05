@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -18,7 +18,7 @@ vi.mock("../lib/tauri", () => ({
   }),
 }));
 
-import { type LicenseStatus } from "../ActivationGate";
+import { COPY_FEEDBACK_MS, type LicenseStatus } from "../ActivationGate";
 import LicenseCard from "./LicenseCard";
 
 function makeStatus(overrides: Partial<LicenseStatus> = {}): LicenseStatus {
@@ -185,5 +185,102 @@ describe("LicenseCard —— 刷新与续期", () => {
 
     await waitFor(() => expect(screen.getByText("已激活")).toBeInTheDocument());
     expect(commandsCalled()).toContain("verify_license_now");
+  });
+
+  it("刷新状态清掉上一次操作的成功提示", async () => {
+    const user = userEvent.setup();
+    let attempt = 0;
+    backend.state.get_license_status = () => {
+      attempt += 1;
+      return Promise.resolve(
+        attempt === 1
+          ? ok(makeStatus({ state: "unactivated" }))
+          : ok(makeStatus({ state: "expired", message: "授权已到期" })),
+      );
+    };
+    backend.state.start_license_trial = ok(
+      makeStatus({ state: "trial", source: "trial", daysLeft: 3 }),
+    );
+    render(<LicenseCard />);
+
+    await user.click(await screen.findByRole("button", { name: "免费试用 3 天" }));
+    expect(await screen.findByText("试用已开通。")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
+    await waitFor(() => expect(screen.getByText("已到期")).toBeInTheDocument());
+    // 旧的成功提示与刷新后的真实状态矛盾，必须随刷新清掉。
+    expect(screen.queryByText("试用已开通。")).toBeNull();
+  });
+});
+
+describe("LicenseCard —— 复制反馈", () => {
+  it("「已复制」超时后复位，再次复制仍给出反馈", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    backend.state.get_license_status = ok(makeStatus());
+    render(<LicenseCard />);
+
+    const copyButton = await screen.findByRole("button", { name: "复制" });
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(copyButton);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByRole("button", { name: "已复制" })).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(COPY_FEEDBACK_MS);
+      });
+      expect(screen.getByRole("button", { name: "复制" })).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "复制" }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByRole("button", { name: "已复制" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("LicenseCard —— 输入法（IME）边界", () => {
+  it("组合输入中的 Enter 是上屏，不触发激活", async () => {
+    const user = userEvent.setup();
+    backend.state.get_license_status = ok(makeStatus({ state: "expired" }));
+    const activateCmd = vi.fn(() => ok(makeStatus({ state: "active" })));
+    backend.state.activate_license = activateCmd;
+    render(<LicenseCard />);
+
+    await user.click(await screen.findByRole("button", { name: "输入新激活码" }));
+    const input = screen.getByRole("textbox", { name: "新激活码" });
+    fireEvent.change(input, { target: { value: "ABCD1234" } });
+
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(activateCmd).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(activateCmd).toHaveBeenCalledTimes(1));
+  });
+
+  it("组合输入期间保持原样，组合结束统一转大写", async () => {
+    const user = userEvent.setup();
+    backend.state.get_license_status = ok(makeStatus({ state: "expired" }));
+    render(<LicenseCard />);
+
+    await user.click(await screen.findByRole("button", { name: "输入新激活码" }));
+    const input = screen.getByRole("textbox", { name: "新激活码" }) as HTMLInputElement;
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "abcd" } });
+    expect(input.value).toBe("abcd");
+
+    fireEvent.compositionEnd(input, { target: { value: "abcd" } });
+    expect(input.value).toBe("ABCD");
   });
 });

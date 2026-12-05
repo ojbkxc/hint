@@ -1,6 +1,15 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+// @ts-expect-error 测试环境没有 @types/node；vitest 运行在 Node 里，运行时可用。
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * CSS 守卫：jsdom 不加载样式表，Vitest 又把 .css 模块替成空串（?raw 也一样），
+ * 所以直接从磁盘读源文件。只断言关键规则存在，避免视觉 bug 悄悄回归。
+ */
+// @ts-expect-error 测试环境没有 @types/node（process 由 vitest 的 Node 运行时提供）
+const APP_CSS = readFileSync(`${process.cwd()}/src/App.css`, "utf8");
 
 const backend = vi.hoisted(() => {
   const calls: Array<{ command: string; args: unknown }> = [];
@@ -96,6 +105,16 @@ describe("VersionCard —— 版本号显示", () => {
     render(<VersionCard />);
 
     await waitFor(() => expect(screen.getByText("读取失败")).toBeInTheDocument());
+  });
+
+  it("命令返回空串时也按读取失败处理，不会永远停在「读取中…」", async () => {
+    // `appVersion ? … : versionFailed ? … : "读取中…"`：空串是假值，
+    // 旧逻辑把它当成功存下来，两个分支都不显示，界面永远「读取中…」。
+    backend.state.appVersion = "";
+    render(<VersionCard />);
+
+    await waitFor(() => expect(screen.getByText("读取失败")).toBeInTheDocument());
+    expect(screen.queryByText("读取中…")).not.toBeInTheDocument();
   });
 });
 
@@ -232,5 +251,77 @@ describe("VersionCard —— 跳转更新", () => {
     await waitFor(() =>
       expect(screen.getByText("安装程序已启动，本窗口即将关闭。")).toBeInTheDocument(),
     );
+  });
+});
+
+describe("VersionCard —— 失败后可以重试", () => {
+  /** 检查 → 发现新版本 → 点更新，返回等待下载失败的公共前置。 */
+  async function reachUpdateFailure() {
+    const user = userEvent.setup();
+    backend.state.checkResult = UPDATE;
+    backend.state.downloadResult = () => Promise.reject("下载中断：连接重置");
+    render(<VersionCard />);
+    await screen.findByText("v1.1.121");
+
+    await user.click(screen.getByRole("button", { name: "检查更新" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "更新到 v1.1.130" }),
+      ).toBeInTheDocument(),
+    );
+    await user.click(screen.getByRole("button", { name: "更新到 v1.1.130" }));
+    await waitFor(() => expect(screen.getByText(/下载失败/)).toBeInTheDocument());
+    return user;
+  }
+
+  it("下载失败不是终态：检查与更新按钮恢复可用，重试会再次下载", async () => {
+    const user = await reachUpdateFailure();
+
+    // 旧实现把 error 也算作「更新流程未结束」，两个按钮永久禁用，
+    // 用户只能重启软件。
+    expect(screen.getByRole("button", { name: "更新到 v1.1.130" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "检查更新" })).toBeEnabled();
+
+    backend.state.downloadResult = "/tmp/setup.exe";
+    await user.click(screen.getByRole("button", { name: "更新到 v1.1.130" }));
+    await waitFor(() =>
+      expect(
+        commandsCalled().filter((command) => command === "download_update"),
+      ).toHaveLength(2),
+    );
+  });
+
+  it("安装失败后同样可以重试", async () => {
+    const user = userEvent.setup();
+    backend.state.checkResult = UPDATE;
+    backend.state.installResult = () => Promise.reject("安装程序启动失败");
+    render(<VersionCard />);
+    await screen.findByText("v1.1.121");
+
+    await user.click(screen.getByRole("button", { name: "检查更新" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "更新到 v1.1.130" }),
+      ).toBeInTheDocument(),
+    );
+    await user.click(screen.getByRole("button", { name: "更新到 v1.1.130" }));
+    await waitFor(() => expect(screen.getByText(/安装失败/)).toBeInTheDocument());
+
+    expect(screen.getByRole("button", { name: "更新到 v1.1.130" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "检查更新" })).toBeEnabled();
+  });
+});
+
+describe("VersionCard —— 错误提示样式", () => {
+  it(".status-error 有定义（失败提示显示为红色而不是正文色）", () => {
+    // 这两个类名只在 JSX 里出现过、样式表里没有规则：检查失败/下载失败
+    // 会以正文色显示，与普通说明没有视觉区别。
+    const rule = APP_CSS.match(/\.status-error\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(rule).toContain("var(--danger-text)");
+  });
+
+  it(".test-result-error 与结论行留出间距", () => {
+    const rule = APP_CSS.match(/\.test-result-error\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(rule).toContain("margin-top");
   });
 });

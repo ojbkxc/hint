@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { describeError, isTauri, safeInvoke } from "../lib/tauri";
 import type {
@@ -50,11 +50,32 @@ export default function QaLibraryCard({ form, patch }: Props) {
   const [importing, setImporting] = useState(false);
   const [status, setStatus] = useState("");
   const [saving, setSaving] = useState(false);
+  /** 当前持有的库是否已写入磁盘（决定「当前持有」提示与替换确认口径）。 */
+  const [saved, setSaved] = useState(false);
 
   const [previewQuestion, setPreviewQuestion] = useState("");
   const [previewing, setPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const [preview, setPreview] = useState<QaRetrieval | null>(null);
+
+  /**
+   * 最新持有的库，每次渲染同步。
+   *
+   * 预览是异步动作，期间用户可能导入新库。响应落地前与发起时的库比对，
+   * 不一致就丢弃——否则会展示「基于旧库」的命中结论，与实际装配不一致。
+   * 渲染期同步的理由同 ProfileCard 的 `latest`：提交后才更新会留时间窗。
+   */
+  const latestImported = useRef(imported);
+  latestImported.current = imported;
+
+  /** 预览请求序号：新请求发出后，旧响应（乱序返回）一律丢弃。 */
+  const previewSeq = useRef(0);
+
+  /** 库变了，上一次预览的结论就不再成立。 */
+  function invalidatePreview() {
+    setPreview(null);
+    setPreviewError("");
+  }
 
   /**
    * 选面试题文档 → 后端确定性解析成库。
@@ -83,20 +104,64 @@ export default function QaLibraryCard({ form, patch }: Props) {
         path: selected,
       });
       if (!result.ok) {
-        setImported(null);
-        setStatus(`导入失败：${result.error}`);
+        // 失败不能把之前已解析、尚未保存的库扔掉：那份库仍然有效，用户还能
+        // 保存它。旧实现 `setImported(null)` 会让「保存题库」按钮凭空消失，
+        // 用户之前确认过的切块数也一起丢失。
+        setStatus(
+          `导入失败：${result.error}` +
+            (imported
+              ? `（已保留之前导入的题库：${imported.summary.chunkCount} 块）`
+              : ""),
+        );
         return;
       }
-      setImported(result.data);
-      const summary = result.data.summary;
+      const payload = result.data;
+      // 先验形状再持有：坏数据一旦 setImported，渲染摘要时会直接抛错，
+      // 整张卡片白屏；而且它还会占住「当前持有」，让用户以为导入成功了。
+      if (
+        !payload ||
+        !payload.summary ||
+        !payload.library ||
+        !Array.isArray(payload.library.chunks) ||
+        payload.library.chunks.length === 0
+      ) {
+        setStatus(
+          "导入失败：后端返回的题库数据不完整或为空。" +
+            (imported
+              ? `（已保留之前导入的题库：${imported.summary.chunkCount} 块）`
+              : ""),
+        );
+        return;
+      }
+      // 重复导入会替换当前持有的库。已落盘的库有磁盘副本、替换无损失；
+      // 尚未保存的库一旦被替换就找不回来，先确认。
+      if (imported && !saved) {
+        const confirmed = window.confirm(
+          `导入新文档会替换当前尚未保存的题库（${imported.summary.chunkCount} 块），确定继续吗？`,
+        );
+        if (!confirmed) {
+          setStatus(
+            `已取消导入，保留当前题库（${imported.summary.chunkCount} 块）。`,
+          );
+          return;
+        }
+      }
+      setImported(payload);
+      setSaved(false);
+      invalidatePreview();
+      const summary = payload.summary;
       let message = `已解析 ${summary.sourceFile}：共 ${summary.chunkCount} 块（一问一答 ${summary.qaPairCount} + 检查清单 ${summary.checklistCount} + 整理原则 ${summary.headerCount}）。点「保存题库」写入磁盘。`;
-      if (result.data.previousStale === true) {
+      if (payload.previousStale === true) {
         message += " 注意：已落盘的题库相对这份源文件已过期，保存后以新库为准。";
       }
       setStatus(message);
     } catch (error) {
-      setImported(null);
-      setStatus(`导入失败：${describeError(error)}`);
+      setStatus(
+        `导入失败：${describeError(error)}` +
+          (imported
+            ? `（已保留之前导入的题库：${imported.summary.chunkCount} 块）`
+            : ""),
+      );
     } finally {
       setImporting(false);
     }
@@ -122,6 +187,7 @@ export default function QaLibraryCard({ form, patch }: Props) {
         return;
       }
       patch({ qaLibraryPath: result.data.path });
+      setSaved(true);
       setStatus(
         `已保存 ${result.data.summary.chunkCount} 块到 ${result.data.path}。\
 记得打开「启用题库」开关并点底部「保存全部配置」生效。`,
@@ -137,6 +203,9 @@ export default function QaLibraryCard({ form, patch }: Props) {
   async function runPreview() {
     const question = previewQuestion.trim();
     if (!question) return;
+    const seq = previewSeq.current + 1;
+    previewSeq.current = seq;
+    const libraryAtStart = imported?.library;
     setPreviewing(true);
     setPreviewError("");
     try {
@@ -145,6 +214,10 @@ export default function QaLibraryCard({ form, patch }: Props) {
         library: imported?.library ?? undefined,
         question,
       });
+      // 又发起了新的预览：本次响应已过期，乱序返回时不能覆盖新结果。
+      if (seq !== previewSeq.current) return;
+      // 预览期间导入了新库：结论基于旧库，展示会误导「会注入哪几块」。
+      if (latestImported.current?.library !== libraryAtStart) return;
       if (!result.ok) {
         setPreview(null);
         setPreviewError(`预览失败：${result.error}`);
@@ -152,10 +225,12 @@ export default function QaLibraryCard({ form, patch }: Props) {
       }
       setPreview(result.data);
     } catch (error) {
+      if (seq !== previewSeq.current) return;
+      if (latestImported.current?.library !== libraryAtStart) return;
       setPreview(null);
       setPreviewError(`预览失败：${describeError(error)}`);
     } finally {
-      setPreviewing(false);
+      if (seq === previewSeq.current) setPreviewing(false);
     }
   }
 
@@ -206,7 +281,7 @@ export default function QaLibraryCard({ form, patch }: Props) {
             type="button"
             className="primary"
             onClick={() => void importLibrary()}
-            disabled={importing}
+            disabled={importing || saving}
           >
             {importing ? "解析中…" : "导入面试题文档"}
           </button>
@@ -215,7 +290,7 @@ export default function QaLibraryCard({ form, patch }: Props) {
               type="button"
               className="ghost"
               onClick={() => void saveLibrary()}
-              disabled={saving}
+              disabled={saving || importing}
             >
               {saving ? "保存中…" : "保存题库"}
             </button>
@@ -228,7 +303,9 @@ export default function QaLibraryCard({ form, patch }: Props) {
             {imported.summary.qaPairCount} + 检查清单 {imported.summary.checklistCount}{" "}
             + 整理原则 {imported.summary.headerCount}），常驻段{" "}
             {imported.summary.alwaysChars} 字，全库 {imported.summary.totalChars} 字。
-            点「保存题库」写入磁盘后才会参与装配。
+            {saved
+              ? "已写入磁盘，参与装配；重新导入并保存可替换。"
+              : "点「保存题库」写入磁盘后才会参与装配。"}
           </p>
         )}
 

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   asLicenseStatus,
+  COPY_FEEDBACK_MS,
   copyToClipboard,
   isLicenseUsable,
   type LicenseState,
@@ -67,10 +68,32 @@ export default function LicenseCard() {
   const [code, setCode] = useState("");
   const [copied, setCopied] = useState(false);
 
+  /** 卸载守卫：异步响应到达时不再写状态。 */
+  const mountedRef = useRef(true);
+  /** 输入法是否处于组合输入中（组合期间的 Enter 是上屏，不是提交）。 */
+  const composingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  /** 「已复制」超时复位：否则复制过一次后按钮永远停在「已复制」。 */
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), COPY_FEEDBACK_MS);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
   const loadStatus = useCallback(async () => {
     setRefreshing(true);
     setError("");
+    // 刷新后旧的成功提示（如「试用已开通。」）不再成立，先清掉。
+    setNotice("");
     const result = await safeInvoke<LicenseStatus>("get_license_status");
+    if (!mountedRef.current) return;
     setRefreshing(false);
     if (!result.ok) {
       setError(`读取激活状态失败：${result.error}`);
@@ -99,6 +122,7 @@ export default function LicenseCard() {
       setError("");
       setNotice("");
       const result = await call();
+      if (!mountedRef.current) return;
       setBusyAction(null);
       if (!result.ok) {
         setError(result.error);
@@ -155,7 +179,11 @@ export default function LicenseCard() {
     if (!status) return;
     const text = status.deviceIdDisplay || status.deviceId;
     if (!text) return;
-    if (await copyToClipboard(text)) {
+    // 先复位再复制：连点也能重新触发「已复制」，并重置复位计时。
+    setCopied(false);
+    const ok = await copyToClipboard(text);
+    if (!mountedRef.current) return;
+    if (ok) {
       setCopied(true);
       setError("");
     } else {
@@ -258,10 +286,20 @@ export default function LicenseCard() {
               aria-label="新激活码"
               onChange={(event) => {
                 // 与启动门禁一致：统一大写，允许不带横线，后端负责归一化。
-                setCode(event.target.value.toUpperCase());
+                // IME 组合期间保持原样：改写 value 会打断输入法的候选流程。
+                const value = event.target.value;
+                setCode(composingRef.current ? value : value.toUpperCase());
+              }}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
+              onCompositionEnd={(event) => {
+                composingRef.current = false;
+                setCode(event.currentTarget.value.toUpperCase());
               }}
               onKeyDown={(event) => {
-                if (event.key === "Enter") activate();
+                // 组合输入中的 Enter 是「上屏候选」，不能当作提交。
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) activate();
               }}
             />
             <button

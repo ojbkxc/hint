@@ -8,7 +8,12 @@ const backend = vi.hoisted(() => {
   const state: {
     importText: (path: string) => unknown;
     organizeProfile: () => unknown;
-  } = { importText: () => "", organizeProfile: () => null };
+    retrievePreview: () => unknown;
+  } = {
+    importText: () => "",
+    organizeProfile: () => null,
+    retrievePreview: () => null,
+  };
   return { calls, state };
 });
 
@@ -27,6 +32,9 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
     if (command === "organize_profile") {
       return Promise.resolve().then(() => backend.state.organizeProfile());
+    }
+    if (command === "profile_retrieve_preview") {
+      return Promise.resolve().then(() => backend.state.retrievePreview());
     }
     return Promise.resolve(null);
   }),
@@ -67,6 +75,7 @@ beforeEach(() => {
   backend.calls.length = 0;
   backend.state.importText = () => "";
   backend.state.organizeProfile = () => null;
+  backend.state.retrievePreview = () => null;
   dialog.state.nextSelection = null;
 });
 
@@ -755,5 +764,308 @@ describe("ProfileCard —— 用当前资料整理", () => {
         screen.getByRole("button", { name: "用当前资料整理" }),
       ).toBeEnabled();
     });
+  });
+});
+
+describe("ProfileCard —— 导入覆盖确认与空内容边界", () => {
+  it("目标框已有内容时先确认；取消则不再解析文件、原内容保持不变", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "D:\\docs\\新简历.txt";
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { patch } = renderCard(makeForm({ resume: "手工维护的旧简历" }));
+
+    await user.click(screen.getAllByRole("button", { name: "从文件导入" })[0]);
+
+    expect(confirmSpy).toHaveBeenCalledWith(
+      expect.stringContaining("覆盖当前「简历」"),
+    );
+    expect(importCalls()).toHaveLength(0);
+    expect(patch).not.toHaveBeenCalled();
+    expect(screen.getByText("已取消导入，原内容保持不变。")).toBeInTheDocument();
+    confirmSpy.mockRestore();
+  });
+
+  it("确认后继续导入并覆盖", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "D:\\docs\\新简历.txt";
+    backend.state.importText = () => "新简历正文";
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { patchLast } = renderCard(makeForm({ resume: "旧简历" }));
+
+    await user.click(screen.getAllByRole("button", { name: "从文件导入" })[0]);
+
+    await waitFor(() => {
+      expect(patchLast()).toEqual({ resume: "新简历正文" });
+    });
+    expect(importCalls()).toHaveLength(1);
+    confirmSpy.mockRestore();
+  });
+
+  it("目标框为空时不弹确认", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "D:\\docs\\a.txt";
+    backend.state.importText = () => "正文";
+    const confirmSpy = vi.spyOn(window, "confirm");
+    renderCard(makeForm());
+
+    await user.click(screen.getAllByRole("button", { name: "从文件导入" })[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText("已导入 a.txt（2 字）")).toBeInTheDocument();
+    });
+    expect(confirmSpy).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
+  });
+
+  it("后端返回空文本（解码后无文字）时不覆盖原文，按导入失败处理", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "D:\\docs\\空.txt";
+    backend.state.importText = () => "  \n\t ";
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { patch } = renderCard(makeForm({ resume: "原有内容" }));
+
+    await user.click(screen.getAllByRole("button", { name: "从文件导入" })[0]);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "导入失败：文件里没有可导入的文字（空文件或无法提取文本）。",
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(patch).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
+  });
+
+  it("导入状态不挂在「项目资料」分组里（导入简历时也不会显示到别的字段下）", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "D:\\docs\\a.txt";
+    backend.state.importText = () => "正文";
+    renderCard();
+
+    await user.click(screen.getAllByRole("button", { name: "从文件导入" })[0]);
+
+    const status = await screen.findByText("已导入 a.txt（2 字）");
+    expect(status.closest(".field-group")).toBeNull();
+  });
+});
+
+describe("ProfileCard —— 整理覆盖确认与在途编辑保护", () => {
+  const profile: Settings["profile"] = {
+    organizedAt: 1,
+    sources: ["简历.md"],
+    facts: [
+      { kind: "basics", text: "张三 5年测试开发", tags: ["张三"] },
+      { kind: "project", text: "[P1] 自动化平台", tags: ["自动化"] },
+    ],
+  };
+  const organized: Settings["profile"] = {
+    organizedAt: 2,
+    sources: ["简历", "项目资料"],
+    facts: [
+      { kind: "basics", text: "新的基础事实", tags: [] },
+      { kind: "project", text: "新的项目事实", tags: [] },
+      { kind: "skill", text: "新的技能事实", tags: [] },
+    ],
+  };
+
+  /** 让 patch 真正回写 props（模拟 Dashboard 的表单状态）。 */
+  function StatefulCard({
+    initial,
+    onForm,
+  }: {
+    initial: Settings;
+    onForm: (form: Settings) => void;
+  }) {
+    const [form, setForm] = useState(initial);
+    onForm(form);
+    return (
+      <ProfileCard
+        form={form}
+        patch={(next) => setForm((current) => ({ ...current, ...next }))}
+      />
+    );
+  }
+
+  it("已有档案时重新整理先确认；取消则不调用模型、档案不变", async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { patch } = renderCard(makeForm({ resume: "五年", profile }));
+
+    await user.click(screen.getByRole("button", { name: "用当前资料整理" }));
+
+    expect(confirmSpy).toHaveBeenCalledWith(
+      expect.stringContaining("覆盖当前档案（2 条事实"),
+    );
+    expect(organizeCalls()).toHaveLength(0);
+    expect(patch).not.toHaveBeenCalled();
+    expect(screen.getByText("已取消整理，当前档案保持不变。")).toBeInTheDocument();
+    confirmSpy.mockRestore();
+  });
+
+  it("选择文档并整理同样先确认；取消则连文件对话框都不打开", async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const mockedOpen = vi.mocked(open);
+    mockedOpen.mockClear();
+    renderCard(makeForm({ profile }));
+
+    await user.click(screen.getByRole("button", { name: "选择文档并整理" }));
+
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(mockedOpen).not.toHaveBeenCalled();
+    expect(organizeCalls()).toHaveLength(0);
+    expect(screen.getByText("已取消整理，当前档案保持不变。")).toBeInTheDocument();
+    confirmSpy.mockRestore();
+  });
+
+  it("整理期间用户删除事实：结果丢弃，不覆盖编辑", async () => {
+    const user = userEvent.setup();
+    let release!: (value: unknown) => void;
+    backend.state.organizeProfile = () =>
+      new Promise((resolve) => {
+        release = resolve;
+      });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    let latest = makeForm({ resume: "五年", profile });
+    render(
+      <StatefulCard
+        initial={latest}
+        onForm={(form) => {
+          latest = form;
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "用当前资料整理" }));
+    expect(screen.getByRole("button", { name: "整理中…" })).toBeInTheDocument();
+
+    // 模型还在跑，用户先删掉一条事实（整理按钮禁用，但事实列表仍可编辑）。
+    await user.click(screen.getByLabelText("删除第 1 条事实"));
+    expect(latest.profile?.facts).toHaveLength(1);
+
+    await act(async () => {
+      release(organized);
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByText(/整理期间档案或资料被修改，结果未覆盖你当前的编辑/),
+      ).toBeInTheDocument();
+    });
+    // 整理结果没有把被删掉的事实「复活」。
+    expect(latest.profile?.facts).toHaveLength(1);
+    expect(latest.profile?.facts[0].text).toBe("[P1] 自动化平台");
+    confirmSpy.mockRestore();
+  });
+
+  it("整理期间用户修改简历：结果丢弃（结果基于旧资料）", async () => {
+    const user = userEvent.setup();
+    let release!: (value: unknown) => void;
+    backend.state.organizeProfile = () =>
+      new Promise((resolve) => {
+        release = resolve;
+      });
+    let latest = makeForm({ resume: "五年" });
+    render(
+      <StatefulCard
+        initial={latest}
+        onForm={(form) => {
+          latest = form;
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "用当前资料整理" }));
+    fireEvent.change(screen.getByLabelText("简历"), {
+      target: { value: "六年" },
+    });
+    expect(latest.resume).toBe("六年");
+
+    await act(async () => {
+      release(organized);
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByText(/整理期间档案或资料被修改，结果未覆盖你当前的编辑/),
+      ).toBeInTheDocument();
+    });
+    expect(latest.profile).toBeNull();
+  });
+});
+
+describe("ProfileCard —— 检索预览的失效与乱序", () => {
+  const profile: Settings["profile"] = {
+    organizedAt: 1,
+    sources: ["简历.md"],
+    facts: [
+      { kind: "basics", text: "李四 3年测试", tags: [] },
+      { kind: "project", text: "[X1] 中间件选型", tags: ["kafka"] },
+    ],
+  };
+  const PREVIEW = {
+    always: "常驻段",
+    matched: "命中段：kafka",
+    matchedIndices: [1],
+  };
+
+  it("预览期间档案被改：旧响应不展示", async () => {
+    const user = userEvent.setup();
+    let release!: (value: unknown) => void;
+    backend.state.retrievePreview = () =>
+      new Promise((resolve) => {
+        release = resolve;
+      });
+    const { rerender } = render(
+      <ProfileCard form={makeForm({ profile })} patch={vi.fn()} />,
+    );
+
+    await user.type(screen.getByLabelText("检索预览问题"), "kafka");
+    await user.click(screen.getByRole("button", { name: "预览" }));
+
+    // 预览在途时档案被改（模拟别的入口更新了档案）。
+    rerender(
+      <ProfileCard
+        form={makeForm({
+          profile: {
+            ...profile,
+            facts: [
+              ...profile.facts,
+              { kind: "skill", text: "新增事实", tags: [] },
+            ],
+          },
+        })}
+        patch={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      release(PREVIEW);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "预览" })).toBeEnabled();
+    });
+    expect(screen.queryByText(/这个问题会发送/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/命中段：kafka/)).not.toBeInTheDocument();
+  });
+
+  it("清除档案后旧预览不再显示（重新有档案时也不带出来）", async () => {
+    const user = userEvent.setup();
+    backend.state.retrievePreview = () => PREVIEW;
+    const { rerender, patch } = renderCard(makeForm({ profile }));
+
+    await user.type(screen.getByLabelText("检索预览问题"), "kafka");
+    await user.click(screen.getByRole("button", { name: "预览" }));
+    await waitFor(() => {
+      expect(screen.getByText(/这个问题会发送/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "清除档案" }));
+    // 父组件应用 patch 后档案为空，随后又重新整理出档案（同一组件实例，
+    // 内部预览 state 保留）——旧预览不能跟着回来。
+    rerender(<ProfileCard form={makeForm({ profile })} patch={patch} />);
+
+    expect(screen.queryByText(/这个问题会发送/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/命中段：kafka/)).not.toBeInTheDocument();
   });
 });

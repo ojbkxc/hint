@@ -806,6 +806,276 @@ describe("useSettingsForm —— 配置损坏提示的调用收敛", () => {
   });
 });
 
+describe("useSettingsForm —— 保存/测试期间的并发编辑（竞态）", () => {
+  /**
+   * 保存要先写钥匙串（save_api_key）再写配置，钥匙串在真机上可能卡几百毫秒。
+   * 这段时间里输入框并不禁用——用户完全可能继续改 Base URL / 模型 / Key。
+   *
+   * 旧实现用调用时的闭包快照组装 save_settings，还会把「按旧协议规范化后的
+   * Base URL」写回表单：用户刚改的值被旧快照覆盖，界面上看起来保存成功，
+   * 实际落盘的是改动前的值。
+   */
+  it("保存期间修改 Base URL：按最新输入规范化后随本次保存落盘，不被旧快照覆盖", async () => {
+    const keyPending = deferred<unknown>();
+    route("save_api_key", () => keyPending.promise);
+    route("save_settings", () => null);
+    const { result } = await mount();
+
+    act(() => {
+      result.current.setApiKey("sk-1");
+      result.current.patch({ baseUrl: "api.deepseek.com" });
+    });
+    let running!: Promise<boolean>;
+    act(() => {
+      running = result.current.save();
+    });
+    await flush();
+    expect(result.current.action).toBe("save");
+
+    // 保存还卡在钥匙串写入，用户把 Base URL 改成另一个地址
+    act(() => {
+      result.current.patch({ baseUrl: "api.example.com" });
+    });
+
+    await act(async () => {
+      keyPending.resolve(null);
+      await running;
+    });
+
+    const args = onlyArgs("save_settings")[0] as { settings: { baseUrl: string } };
+    expect(args.settings.baseUrl).toBe("https://api.example.com/v1");
+    expect(result.current.form.baseUrl).toBe("https://api.example.com/v1");
+  });
+
+  it("保存期间切协议：旧协议规范化出的 Base URL 不能写进新协议的表单", async () => {
+    const keyPending = deferred<unknown>();
+    route("save_api_key", () => keyPending.promise);
+    route("save_settings", () => null);
+    const { result } = await mount();
+
+    act(() => {
+      result.current.setApiKey("sk-1");
+      result.current.patch({ baseUrl: "api.deepseek.com" });
+    });
+    let running!: Promise<boolean>;
+    act(() => {
+      running = result.current.save();
+    });
+    await flush();
+
+    act(() => {
+      result.current.patch({ provider: "anthropic" });
+    });
+    await flush();
+
+    await act(async () => {
+      keyPending.resolve(null);
+      await running;
+    });
+
+    // 本次保存仍是发起时的 openai 快照（载荷按 openai 规范化）
+    const args = onlyArgs("save_settings")[0] as {
+      settings: { provider: string; baseUrl: string };
+    };
+    expect(args.settings.provider).toBe("openai");
+    expect(args.settings.baseUrl).toBe("https://api.deepseek.com/v1");
+    // 但表单已经切到 anthropic，不能被旧协议的结果改写
+    expect(result.current.form.provider).toBe("anthropic");
+    expect(result.current.form.baseUrl).toBe("api.deepseek.com");
+  });
+
+  it("保存期间粘贴了新的 Key：不清空输入框（旧 Key 已保存，新 Key 还没）", async () => {
+    const keyPending = deferred<unknown>();
+    route("save_api_key", () => keyPending.promise);
+    route("save_settings", () => null);
+    const { result } = await mount();
+
+    act(() => {
+      result.current.setApiKey("sk-old");
+    });
+    let running!: Promise<boolean>;
+    act(() => {
+      running = result.current.save();
+    });
+    await flush();
+
+    act(() => {
+      result.current.setApiKey("sk-new");
+    });
+
+    await act(async () => {
+      keyPending.resolve(null);
+      await running;
+    });
+
+    expect(onlyArgs("save_api_key")).toEqual([
+      { provider: "openai", key: "sk-old" },
+    ]);
+    // 清空只能针对「提交的那一份」；用户刚粘的新 Key 必须保留
+    expect(result.current.apiKey).toBe("sk-new");
+  });
+
+  it("测试连接保存 Key 期间切协议：不清新协议的 Key，Key 状态不串协议", async () => {
+    route("test_llm", () => ({ text: "ok", model: "m1" }));
+    const keyPending = deferred<unknown>();
+    route("save_api_key", () => keyPending.promise);
+    route("has_api_key", (args) =>
+      (args as { provider: string }).provider === "openai",
+    );
+    const { result } = await mount();
+
+    act(() => {
+      result.current.setApiKey("sk-openai");
+    });
+    let running!: Promise<{ text: string; model: string } | null>;
+    act(() => {
+      running = result.current.testConnection();
+    });
+    // test_llm 已返回，卡在 save_api_key
+    await flush();
+
+    act(() => {
+      result.current.patch({ provider: "anthropic" });
+    });
+    await flush();
+    act(() => {
+      result.current.setApiKey("sk-anthropic");
+    });
+
+    await act(async () => {
+      keyPending.resolve(null);
+      await running;
+    });
+
+    expect(result.current.apiKey).toBe("sk-anthropic");
+    // 旧协议的「已保存」不能写到新协议头上
+    expect(result.current.keySaved).toBe(false);
+    expect(result.current.status).toContain("期间切换了协议");
+    expect(result.current.status).toContain("OpenAI 兼容");
+  });
+
+  it("测试连接保存 Key 期间粘贴新 Key：不清空输入框", async () => {
+    route("test_llm", () => ({ text: "ok", model: "m1" }));
+    const keyPending = deferred<unknown>();
+    route("save_api_key", () => keyPending.promise);
+    route("has_api_key", () => true);
+    const { result } = await mount();
+
+    act(() => {
+      result.current.setApiKey("sk-old");
+    });
+    let running!: Promise<{ text: string; model: string } | null>;
+    act(() => {
+      running = result.current.testConnection();
+    });
+    await flush();
+
+    act(() => {
+      result.current.setApiKey("sk-new");
+    });
+
+    await act(async () => {
+      keyPending.resolve(null);
+      await running;
+    });
+
+    expect(onlyArgs("save_api_key")).toEqual([
+      { provider: "openai", key: "sk-old" },
+    ]);
+    expect(result.current.apiKey).toBe("sk-new");
+    expect(result.current.keySaved).toBe(true);
+  });
+
+  it("保存成功后查 Key 期间切协议：旧协议的查询结果不覆盖新协议的 Key 状态", async () => {
+    route("save_settings", () => null);
+    const keyPending = deferred<unknown>();
+    let hasKeyCalls = 0;
+    route("has_api_key", (args) => {
+      hasKeyCalls += 1;
+      const provider = (args as { provider: string }).provider;
+      // 第 1 次是挂载时查 openai（立即返回 true）；第 2 次是 save 内复查，
+      // 挂起模拟慢钥匙串；第 3 次是切到 anthropic 后的查询（false）。
+      if (provider === "openai" && hasKeyCalls > 1) return keyPending.promise;
+      return provider === "openai";
+    });
+    const { result } = await mount();
+
+    let running!: Promise<boolean>;
+    act(() => {
+      running = result.current.save();
+    });
+    // save_settings 已成功，卡在复查 Key
+    await flush();
+
+    act(() => {
+      result.current.patch({ provider: "anthropic" });
+    });
+    await flush();
+
+    await act(async () => {
+      keyPending.resolve(true);
+      await running;
+    });
+
+    expect(result.current.form.provider).toBe("anthropic");
+    expect(result.current.keySaved).toBe(false);
+  });
+
+  it("save_settings 失败但 Key 已写入钥匙串：keySaved 要更新，徽标不能谎报「未保存」", async () => {
+    route("save_api_key", () => null);
+    route("save_settings", () => Promise.reject("保存配置失败：模型名为空"));
+    route("has_api_key", () => false);
+    const { result } = await mount();
+
+    act(() => {
+      result.current.setApiKey("sk-x");
+    });
+    let saved: boolean | undefined;
+    await act(async () => {
+      saved = await result.current.save();
+    });
+
+    expect(saved).toBe(false);
+    expect(result.current.status).toContain("保存配置失败");
+    // Key 已经进钥匙串了：配置没保存成功不代表 Key 没保存
+    expect(result.current.keySaved).toBe(true);
+    // 输入框内容与提交的一致，正常清空
+    expect(result.current.apiKey).toBe("");
+  });
+
+  it("旧 loadModels 请求返回时：不清掉仍在途的新请求的 busy / action", async () => {
+    const pendings: Array<ReturnType<typeof deferred<unknown>>> = [];
+    route("fetch_models", () => {
+      const pending = deferred<unknown>();
+      pendings.push(pending);
+      return pending.promise;
+    });
+    const { result } = await mount();
+
+    await act(async () => {
+      void result.current.loadModels();
+      void result.current.loadModels();
+    });
+    expect(pendings).toHaveLength(2);
+
+    // 旧请求先回来：它是过期结果，但新请求还在途，busy 不能被它清掉
+    await act(async () => {
+      pendings[0].resolve(["旧模型"]);
+    });
+    await flush();
+    expect(result.current.busy).toBe(true);
+    expect(result.current.action).toBe("models");
+
+    await act(async () => {
+      pendings[1].resolve(["新模型"]);
+    });
+    await flush();
+    expect(result.current.busy).toBe(false);
+    expect(result.current.action).toBe("");
+    expect(result.current.models).toEqual(["新模型"]);
+  });
+});
+
 describe("useSettingsForm —— 会话进行中保存的提示", () => {
   /**
    * 会话进行中保存配置：提示里必须说明「本场不生效」。

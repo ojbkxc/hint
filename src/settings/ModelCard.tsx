@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { describeError } from "../lib/tauri";
 import type { FormAction, Provider, Settings } from "./types";
 import { PRESETS, detectProvider, normalizeBaseUrl } from "./types";
 import type { TestConnectionResult } from "./useSettingsForm";
@@ -108,6 +109,22 @@ export default function ModelCard(props: Props) {
   /** 最近一次「测试连接」的结果卡数据；null = 尚未测试。 */
   const [testResult, setTestResult] = useState<TestOutcome | null>(null);
 
+  /**
+   * 当前配置签名：结果卡只对「测试时的那份配置」有效。
+   *
+   * 渲染期赋值（与 useSettingsForm 的 providerRef 同一手法），保证测试在
+   * await 返回时拿到的是最新值：期间用户改了地址/模型/协议，迟到的结果必须丢弃，
+   * 否则结果卡会拿旧配置的「连接成功」冒充新配置的结论。
+   */
+  const formSignature = `${form.provider}\u0000${form.baseUrl}\u0000${form.model}`;
+  const formSignatureRef = useRef(formSignature);
+  formSignatureRef.current = formSignature;
+
+  // 已有结果卡时改了配置：旧结论立即失效，不能继续挂在界面上误导用户。
+  useEffect(() => {
+    setTestResult(null);
+  }, [form.provider, form.baseUrl, form.model]);
+
   /** 表单与某个预设完全一致时高亮该芯片（纯展示，不影响点击行为）。 */
   const activePreset = PRESETS.find(
     (preset) =>
@@ -123,10 +140,32 @@ export default function ModelCard(props: Props) {
   // 与原 onClick={() => void props.onTest()} 等价：同一个回调、同样的禁用逻辑，
   // 只是在展示层补一份耗时与成败，用于渲染结果卡。
   async function runTest() {
+    const startedSignature = formSignatureRef.current;
     setTestResult(null);
     const startedAt = performance.now();
-    const response = await props.onTest();
+    let response: TestConnectionResult | null = null;
+    let caught = false;
+    let thrown: unknown = null;
+    try {
+      response = await props.onTest();
+    } catch (error) {
+      // 回调异常也要落到结果卡里：否则点击后界面毫无反应（旧实现会留下
+      // 一条未处理的 Promise rejection，用户什么都看不到）。
+      caught = true;
+      thrown = error;
+    }
+    // 测试期间配置被改过：这份结果属于旧地址/旧模型，写回结果卡会误导。
+    if (formSignatureRef.current !== startedSignature) return;
     const elapsedMs = Math.max(0, Math.round(performance.now() - startedAt));
+    if (caught) {
+      setTestResult({
+        ok: false,
+        model: "",
+        elapsedMs,
+        error: `测试连接异常：${describeError(thrown)}`,
+      });
+      return;
+    }
     const failed = !response || !!response.error;
     setTestResult({
       ok: !failed,

@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,7 +22,10 @@ vi.mock("./lib/tauri", () => ({
   }),
 }));
 
-import ActivationGate, { type LicenseStatus } from "./ActivationGate";
+import ActivationGate, {
+  COPY_FEEDBACK_MS,
+  type LicenseStatus,
+} from "./ActivationGate";
 
 function makeStatus(overrides: Partial<LicenseStatus> = {}): LicenseStatus {
   return {
@@ -327,5 +330,197 @@ describe("ActivationGate —— 重装恢复（restore_license）", () => {
     await screen.findByRole("textbox", { name: "激活码" });
     await waitFor(() => expect(commandsCalled()).toContain("restore_license"));
     expect(commandsCalled().filter((c) => c === "restore_license")).toHaveLength(1);
+  });
+});
+
+describe("ActivationGate —— 复制反馈", () => {
+  it("「已复制」超时后复位，再次复制仍给出反馈", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    backend.state.get_license_status = ok(makeStatus({ state: "unactivated" }));
+    render(<ActivationGate onDone={vi.fn()} />);
+
+    const copyButton = await screen.findByRole("button", { name: "复制" });
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(copyButton);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByRole("button", { name: "已复制" })).toBeInTheDocument();
+
+      // 反馈必须复位，否则第二次复制时按钮文案毫无变化。
+      act(() => {
+        vi.advanceTimersByTime(COPY_FEEDBACK_MS);
+      });
+      expect(screen.getByRole("button", { name: "复制" })).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "复制" }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByRole("button", { name: "已复制" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("剪贴板兜底也失败时不残留临时 textarea", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: () => Promise.reject(new Error("permission denied")) },
+    });
+    const original = Object.getOwnPropertyDescriptor(document, "execCommand");
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: () => {
+        throw new Error("execCommand 不可用");
+      },
+    });
+    try {
+      backend.state.get_license_status = ok(makeStatus({ state: "unactivated" }));
+      render(<ActivationGate onDone={vi.fn()} />);
+
+      await userEvent.click(await screen.findByRole("button", { name: "复制" }));
+
+      expect(
+        await screen.findByText("复制失败，请手动选择设备码复制。"),
+      ).toBeInTheDocument();
+      // 兜底路径的临时节点必须摘掉，不能每次复制失败都往 body 里塞一个。
+      expect(document.querySelectorAll("textarea")).toHaveLength(0);
+    } finally {
+      if (original) Object.defineProperty(document, "execCommand", original);
+      else delete (document as unknown as { execCommand?: unknown }).execCommand;
+    }
+  });
+});
+
+describe("ActivationGate —— 输入法（IME）边界", () => {
+  it("组合输入中的 Enter 是上屏，不触发激活", async () => {
+    backend.state.get_license_status = ok(makeStatus({ state: "unactivated" }));
+    const activateCmd = vi.fn(() => ok(makeStatus({ state: "active" })));
+    backend.state.activate_license = activateCmd;
+    render(<ActivationGate onDone={vi.fn()} />);
+
+    const input = await screen.findByRole("textbox", { name: "激活码" });
+    fireEvent.change(input, { target: { value: "ABCD1234" } });
+
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(activateCmd).not.toHaveBeenCalled();
+
+    // 组合结束后的普通 Enter 仍然提交（确认上面的「未调用」不是因为别的原因）。
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(activateCmd).toHaveBeenCalledTimes(1));
+  });
+
+  it("组合输入期间保持原样，组合结束统一转大写", async () => {
+    backend.state.get_license_status = ok(makeStatus({ state: "unactivated" }));
+    render(<ActivationGate onDone={vi.fn()} />);
+
+    const input = (await screen.findByRole("textbox", {
+      name: "激活码",
+    })) as HTMLInputElement;
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "abcd" } });
+    // 组合中改写 value 会打断输入法候选流程，必须原样保留。
+    expect(input.value).toBe("abcd");
+
+    fireEvent.compositionEnd(input, { target: { value: "abcd" } });
+    expect(input.value).toBe("ABCD");
+  });
+});
+
+describe("ActivationGate —— 自动恢复与手动操作的竞态", () => {
+  it("手动试用成功后，后台恢复结果到达不再二次放行", async () => {
+    const user = userEvent.setup();
+    const restore = deferred<unknown>();
+    backend.state.get_license_status = ok(makeStatus({ state: "unactivated" }));
+    backend.state.restore_license = () => restore.promise;
+    backend.state.start_license_trial = ok(makeStatus({ state: "trial", daysLeft: 3 }));
+    const onDone = vi.fn();
+    render(<ActivationGate onDone={onDone} />);
+
+    await user.click(await screen.findByRole("button", { name: "免费试用 3 天" }));
+    await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
+    // 确认恢复请求确实还在途，后面的断言才有意义。
+    expect(commandsCalled()).toContain("restore_license");
+
+    await act(async () => {
+      restore.resolve(ok(makeStatus({ state: "active", source: "activation_code" })));
+    });
+    expect(onDone).toHaveBeenCalledTimes(1);
+  });
+
+  it("手动激活失败后，后台恢复的可用状态不覆盖面板", async () => {
+    const user = userEvent.setup();
+    const restore = deferred<unknown>();
+    backend.state.get_license_status = ok(makeStatus({ state: "unactivated" }));
+    backend.state.restore_license = () => restore.promise;
+    backend.state.activate_license = fail("激活码已被其他设备使用");
+    const onDone = vi.fn();
+    render(<ActivationGate onDone={onDone} />);
+
+    await user.type(await screen.findByRole("textbox", { name: "激活码" }), "BADCODE");
+    await user.click(screen.getByRole("button", { name: "激活" }));
+    expect(await screen.findByText("激活码已被其他设备使用")).toBeInTheDocument();
+
+    await act(async () => {
+      restore.resolve(ok(makeStatus({ state: "active" })));
+    });
+    // 用户手动操作的结果是权威的；过期的后台恢复不能把门打开。
+    expect(onDone).not.toHaveBeenCalled();
+    expect(screen.getByText("激活码已被其他设备使用")).toBeInTheDocument();
+  });
+});
+
+describe("ActivationGate —— 卸载后的异步响应", () => {
+  it("卸载后检查结果才返回：不再发起 restore_license", async () => {
+    const pending = deferred<unknown>();
+    backend.state.get_license_status = () => pending.promise;
+    const { unmount } = render(<ActivationGate onDone={vi.fn()} />);
+    unmount();
+
+    await act(async () => {
+      pending.resolve(ok(makeStatus({ state: "unactivated" })));
+    });
+    expect(commandsCalled()).not.toContain("restore_license");
+  });
+
+  it("卸载后恢复结果才返回：不再调用 onDone", async () => {
+    const restore = deferred<unknown>();
+    backend.state.get_license_status = ok(makeStatus({ state: "unactivated" }));
+    backend.state.restore_license = () => restore.promise;
+    const onDone = vi.fn();
+    const { unmount } = render(<ActivationGate onDone={onDone} />);
+    await screen.findByRole("textbox", { name: "激活码" });
+    unmount();
+
+    await act(async () => {
+      restore.resolve(ok(makeStatus({ state: "active" })));
+    });
+    expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it("卸载后激活结果才返回：不再调用 onDone", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<unknown>();
+    backend.state.get_license_status = ok(makeStatus({ state: "unactivated" }));
+    backend.state.activate_license = () => pending.promise;
+    const onDone = vi.fn();
+    const { unmount } = render(<ActivationGate onDone={onDone} />);
+
+    await user.type(await screen.findByRole("textbox", { name: "激活码" }), "ABC");
+    await user.click(screen.getByRole("button", { name: "激活" }));
+    unmount();
+
+    await act(async () => {
+      pending.resolve(ok(makeStatus({ state: "active" })));
+    });
+    expect(onDone).not.toHaveBeenCalled();
   });
 });

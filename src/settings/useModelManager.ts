@@ -23,6 +23,16 @@ export function useModelManager() {
   const fetching = useRef(false);
   /** 刷新进行中又收到刷新请求：等当前这次结束后再补跑一次（尾随刷新）。 */
   const refreshQueued = useRef(false);
+  /**
+   * `prepare_model` 在途标记。
+   *
+   * 1. 进度事件只在这段时间内有效：命令返回后，迟到的进度事件不能把已由
+   *    `model_status` 落定的 phase 拉回「下载中」——否则界面会永远停在下载中
+   *    （就绪判断、rail 徽标也跟着错），实际下载早已结束。
+   * 2. 兼作重复提交保护：在途时后端会拒绝第二个任务（「模型下载已在进行中」），
+   *    前端不该先切界面再弹一条红字。
+   */
+  const preparing = useRef(false);
   /** 「取消后延迟回读」的定时器；卸载时必须清掉，否则会在组件外触发一次刷新。 */
   const refreshTimer = useRef<number | null>(null);
 
@@ -48,7 +58,9 @@ export function useModelManager() {
     if (disposed.current) return;
     if (!result.ok) {
       setView((current) =>
-        current.phase === "downloading"
+        // 只有下载命令确实还在途时才保留「下载中」；命令已结束（成功/失败/取消）
+        // 后读状态失败，继续停在 downloading 会让界面卡死一个不存在的下载。
+        preparing.current
           ? current
           : { ...current, phase: "error", error: `读取模型状态失败：${result.error}` },
       );
@@ -70,12 +82,15 @@ export function useModelManager() {
     };
   }, [refresh]);
 
-  // 进度事件只覆盖展示态；真正的 phase 落定由命令返回后的 refresh 决定。
+  // 进度事件只覆盖展示态，且只在下载命令在途时接受；
+  // 真正的 phase 落定由命令返回后的 refresh 决定。
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
     void safeListen<unknown>(MODEL_EVENT, (payload) => {
-      if (!active || !isRecord(payload)) return;
+      // 命令返回后到达的迟到进度事件直接丢弃：它描述的是已经结束的下载，
+      // 应用下去会把 phase 从 ready/error 拉回 downloading 并永远卡住。
+      if (!active || !preparing.current || !isRecord(payload)) return;
       setView((current) => applyProgress(current, payload));
     }).then((fn) => {
       if (!active) {
@@ -91,6 +106,10 @@ export function useModelManager() {
   }, []);
 
   const download = useCallback(async () => {
+    // 重复提交保护：prepare_model 在途时直接忽略（按钮通常已切成「取消下载」，
+    // 这里是兜底：后端对并发任务只会回一条「模型下载已在进行中」的错误）。
+    if (preparing.current) return;
+    preparing.current = true;
     // 前端在 ready 态复用同一个按钮做「校验」；校验只读，不需要二次确认。
     setNotice("");
     setBusy(true);
@@ -106,6 +125,8 @@ export function useModelManager() {
     }));
 
     const result = await safeInvoke<boolean>("prepare_model");
+    // 命令已返回：从这一刻起进度事件不再可信（可能还有一条在途的迟到事件）。
+    preparing.current = false;
     setBusy(false);
     if (disposed.current) return;
 

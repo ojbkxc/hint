@@ -700,6 +700,95 @@ describe("Dashboard —— 底部固定栏", () => {
   });
 });
 
+describe("Dashboard —— 渲染隔离比较器", () => {
+  it("切换面试模式后设备卡跟着更新（MemoDevicesCard 比较 interviewMode）", async () => {
+    const utils = await mount();
+    // 默认视频模式：设备卡宣称双通道（loopback 采系统声）。
+    expect(
+      screen.getByText(/双通道（麦克风 \+ loopback）/),
+    ).toBeInTheDocument();
+
+    // 模拟在「面试会话」里把采集方式切到电话：form 变了，但设备卡的
+    // loaded/mic/output 都没变——比较器漏掉 interviewMode 时卡片不会刷新。
+    hooks.settings = makeForm({
+      form: { ...EMPTY_SETTINGS, interviewMode: "phone" } as Settings,
+    });
+    await act(async () => {
+      utils.rerender(<Dashboard />);
+    });
+
+    expect(screen.getByText(/单通道（仅麦克风）/)).toBeInTheDocument();
+    expect(
+      screen.queryByText(/双通道（麦克风 \+ loopback）/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("改了代理模式后点「测试连接」，用的是最新表单（memo 不拿旧闭包）", async () => {
+    const user = userEvent.setup();
+    // 每个表单快照配一个只认自己那份配置的 testConnection：
+    // 回调若闭包了旧表单，答案区会显示旧代理模式。
+    const probeForm = (proxyMode: Settings["proxyMode"]) => {
+      const form: Settings = {
+        ...EMPTY_SETTINGS,
+        baseUrl: "https://api.deepseek.com/v1",
+        model: "deepseek-chat",
+        proxyMode,
+      };
+      return makeForm({
+        form,
+        testConnection: vi.fn(() =>
+          Promise.resolve({ text: `proxy=${proxyMode}`, model: form.model }),
+        ),
+      });
+    };
+    hooks.settings = probeForm("system");
+    const utils = await mount();
+
+    // 代理模式不在 MemoModelCard 的比较字段里：ModelCard 不会重渲染，
+    // 它手里的 onTest 必须是「读最新表单」的稳定回调。
+    hooks.settings = probeForm("manual");
+    await act(async () => {
+      utils.rerender(<Dashboard />);
+    });
+
+    await user.click(screen.getByRole("button", { name: "测试连接" }));
+
+    expect(await screen.findByLabelText("测试连接返回内容")).toHaveTextContent(
+      "proxy=manual",
+    );
+  });
+
+  it("改了代理模式后点「刷新模型」，同样用最新表单", async () => {
+    const user = userEvent.setup();
+    const seen: string[] = [];
+    const probeForm = (proxyMode: Settings["proxyMode"]) => {
+      const form: Settings = {
+        ...EMPTY_SETTINGS,
+        baseUrl: "https://api.deepseek.com/v1",
+        model: "deepseek-chat",
+        proxyMode,
+      };
+      return makeForm({
+        form,
+        loadModels: vi.fn(() => {
+          seen.push(proxyMode);
+          return Promise.resolve();
+        }),
+      });
+    };
+    hooks.settings = probeForm("system");
+    const utils = await mount();
+
+    hooks.settings = probeForm("manual");
+    await act(async () => {
+      utils.rerender(<Dashboard />);
+    });
+
+    await user.click(screen.getByRole("button", { name: "刷新模型" }));
+    expect(seen).toEqual(["manual"]);
+  });
+});
+
 describe("Dashboard —— 测试连接流转", () => {
   it("点「测试连接」走 form.testConnection，答案写入测试结果区", async () => {
     const testConnection = vi.fn(() =>

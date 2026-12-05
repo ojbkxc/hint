@@ -27,8 +27,11 @@ export const SESSION_STATE_LABEL: Record<string, string> = {
 
 export default function SessionCard({ control, form, patch }: Props) {
   const { state, message, running, busy, busyAction, error, notice, sessionId } = control;
-  const listening = state === "listening";
   const connecting = state === "connecting";
+  // 能否手动提问按「会话是否在跑」判定，与共享状态机 isSessionActive 同口径：
+  // ready / connected 也是运行中，只认 listening 会让这两种状态下输入框被禁用。
+  // connecting 例外——引擎还没就绪，后端 ask_question 会直接报「还没有开始面试会话」。
+  const canAsk = running && !connecting;
 
   const interviewMode: InterviewMode = form?.interviewMode ?? "video";
   const showModeSelector = Boolean(form && patch);
@@ -60,7 +63,7 @@ export default function SessionCard({ control, form, patch }: Props) {
 
   const startLabel = connecting
     ? "正在启动…"
-    : busy
+    : busyAction === "start"
       ? "启动中…"
       : state === "error"
         ? "重新开始面试"
@@ -125,7 +128,7 @@ export default function SessionCard({ control, form, patch }: Props) {
         )}
 
         {message && !error && !connecting && <p className="muted small">当前状态：{message}</p>}
-        {sessionId !== null && listening && (
+        {sessionId !== null && canAsk && (
           <p className="muted small">本次会话编号：{sessionId}</p>
         )}
 
@@ -168,22 +171,37 @@ export default function SessionCard({ control, form, patch }: Props) {
               value={manualQuestion}
               onChange={(event) => setManualQuestion(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !asking) void askManual();
+                // 中文输入法组词中回车是「确认候选词」而不是「提交」：
+                // 只看 key === "Enter" 会把半截问题发出去并清空输入框。
+                // isComposing 是标准标记，keyCode 229 是组词中按键的兼容标记。
+                const native = event.nativeEvent;
+                if (
+                  event.key === "Enter" &&
+                  !native.isComposing &&
+                  native.keyCode !== 229 &&
+                  !asking
+                ) {
+                  void askManual();
+                }
               }}
-              disabled={!listening}
+              disabled={!canAsk}
             />
             <button
               type="button"
               className="secondary"
               onClick={() => void askManual()}
-              disabled={!listening || asking || !manualQuestion.trim()}
+              disabled={!canAsk || asking || !manualQuestion.trim()}
             >
               {asking ? "提交中…" : "提问"}
             </button>
           </div>
         </div>
         {askStatus && <p className="muted small">{askStatus}</p>}
-        {!listening && <p className="muted small">开始面试后才能提问。</p>}
+        {!canAsk && (
+          <p className="muted small">
+            {connecting ? "会话启动完成后才能提问。" : "开始面试后才能提问。"}
+          </p>
+        )}
       </div>
 
       <div className="field-group">

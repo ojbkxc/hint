@@ -305,6 +305,83 @@ describe("normalizeBaseUrl", () => {
   });
 });
 
+describe("QA 结构与 Rust serde 契约", () => {
+  /**
+   * QA 库/摘要经 Tauri IPC 从 Rust 结构直接序列化（camelCase）。
+   *
+   * ## 为什么需要
+   *
+   * 后端 `QaLibrarySummary` / `QaLibrary` 有 `parseStats`（解析一致性统计：
+   * 编号断点、空答案比例），注释写明「暴露给界面提示用户检查源文档格式」。
+   * 前端类型漏了它，TS 消费方（题库卡片）读不到，导入统计异常时无法提示——
+   * 用户只会看到「导入成功 N 条」，不知道切坏了。这类字段级缺失不会让单测
+   * 变红，只能靠结构性对等检查发现（与 `settingsFieldParity` 同一思路）。
+   */
+  const qaRust = Object.values(
+    import.meta.glob("../../crates/hint-core/src/qa_index.rs", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }) as Record<string, string>,
+  )[0] ?? "";
+  const tsSource = Object.values(
+    import.meta.glob("./types.ts", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }) as Record<string, string>,
+  )[0] ?? "";
+
+  function rustStructFields(source: string, name: string): string[] {
+    const start = source.indexOf(`pub struct ${name} `);
+    if (start < 0) return [];
+    const end = source.indexOf("\n}", start);
+    const body = source.slice(start, end);
+    const camel = /#\[serde\(rename_all = "camelCase"\)\]/.test(
+      source.slice(Math.max(0, start - 240), start),
+    );
+    const fields: string[] = [];
+    for (const match of body.matchAll(/^\s+pub (\w+):/gm)) {
+      fields.push(
+        camel
+          ? match[1].replace(/_([a-z])/g, (_, c: string) => c.toUpperCase())
+          : match[1],
+      );
+    }
+    return fields;
+  }
+
+  function tsTypeFields(source: string, name: string): string[] {
+    const start = source.indexOf(`export type ${name} = {`);
+    if (start < 0) return [];
+    const end = source.indexOf("\n};", start);
+    const body = source.slice(start, end);
+    const fields: string[] = [];
+    for (const match of body.matchAll(/^\s+(\w+)\??:/gm)) fields.push(match[1]);
+    return fields;
+  }
+
+  it("读到两侧定义（正向对照：解析失败会让后面的断言恒真）", () => {
+    expect(rustStructFields(qaRust, "QaLibrarySummary").length).toBeGreaterThan(5);
+    expect(tsTypeFields(tsSource, "QaLibrarySummary").length).toBeGreaterThan(5);
+    expect(rustStructFields(qaRust, "QaLibrarySummary")).toContain("chunkCount");
+  });
+
+  it("后端 QA 结构的每个字段前端类型都有", () => {
+    const missing: string[] = [];
+    for (const name of ["QaLibrarySummary", "QaLibrary", "QaChunk", "QaParseStats"]) {
+      const fe = new Set(tsTypeFields(tsSource, name));
+      for (const field of rustStructFields(qaRust, name)) {
+        if (!fe.has(field)) missing.push(`${name}.${field}`);
+      }
+    }
+    expect(
+      missing,
+      `这些后端字段前端类型里没有，TS 消费方读不到：\n${missing.join("\n")}`,
+    ).toEqual([]);
+  });
+});
+
 describe("事件与容量契约", () => {
   it("事件名都是 hint:// 前缀且不含非法字符", async () => {
     const { HINT_EVENTS } = await import("../overlay/types");

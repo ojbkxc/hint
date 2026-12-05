@@ -105,6 +105,9 @@ type Phase = "checking" | "prompt";
 
 type BusyAction = "activate" | "trial" | "verify";
 
+/** 「已复制」反馈保持时长：超时复位，用户再次复制时还能看到状态变化。 */
+export const COPY_FEEDBACK_MS = 2000;
+
 /**
  * 复制文本到剪贴板；Clipboard API 不可用或被权限拒绝时回退到临时 textarea。
  * 返回是否复制成功。
@@ -125,10 +128,14 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     textarea.style.position = "fixed";
     textarea.style.opacity = "0";
     document.body.appendChild(textarea);
-    textarea.select();
-    const copied = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return copied;
+    try {
+      textarea.select();
+      return document.execCommand("copy");
+    } finally {
+      // execCommand 抛异常（或被拒绝）时也要把临时节点摘掉，否则每次
+      // 复制失败都会在 body 里留一个不可见 textarea。
+      document.body.removeChild(textarea);
+    }
   } catch {
     return false;
   }
@@ -150,6 +157,35 @@ export default function ActivationGate({ onDone }: { onDone: () => void }) {
   // 都是新引用；用 ref 持有它，让 check 的依赖恒为空、effect 只跑一次。
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
+
+  /** 卸载守卫：异步响应到达时组件可能已经不在了，不能再写状态或放行。 */
+  const mountedRef = useRef(true);
+  /** onDone 只放行一次：check / restore / 手动操作可能并发返回可用状态。 */
+  const doneRef = useRef(false);
+  /** 用户已开始手动激活/试用：后台 restore 的结果视为过期，不再采用。 */
+  const manualActionRef = useRef(false);
+  /** 输入法是否处于组合输入中（组合期间的 Enter 是上屏，不是提交）。 */
+  const composingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const finish = useCallback(() => {
+    if (doneRef.current || !mountedRef.current) return;
+    doneRef.current = true;
+    onDoneRef.current();
+  }, []);
+
+  /** 「已复制」超时复位：否则复制过一次后按钮永远停在「已复制」。 */
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), COPY_FEEDBACK_MS);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
 
   /**
    * restore 每次挂载只发起一次。
@@ -173,20 +209,24 @@ export default function ActivationGate({ onDone }: { onDone: () => void }) {
     if (restoreStartedRef.current) return;
     restoreStartedRef.current = true;
     const result = await safeInvoke<LicenseStatus>("restore_license");
+    // 卸载后到达，或用户已经手动点了激活/试用：后台恢复的结果已过期——
+    // 既不能放行（会与手动操作的结果打架），也不能覆盖面板上刚写入的状态。
+    if (!mountedRef.current || manualActionRef.current) return;
     if (!result.ok) return;
     const restored = asLicenseStatus(result.data);
     if (!restored) return;
     if (isLicenseUsable(restored)) {
-      onDoneRef.current();
+      finish();
       return;
     }
     setStatus(restored);
-  }, []);
+  }, [finish]);
 
   const check = useCallback(async () => {
     setPhase("checking");
     setLoadError("");
     const result = await safeInvoke<LicenseStatus>("get_license_status");
+    if (!mountedRef.current) return;
     if (!result.ok) {
       // 读不到状态不能放行：显示原因 + 重试，由用户恢复现场。
       setPhase("prompt");
@@ -197,11 +237,11 @@ export default function ActivationGate({ onDone }: { onDone: () => void }) {
     if (!next) {
       // 后端没有返回状态（浏览器预览 / 命令未接线）：这条链路不存在，
       // 放行避免开发预览被锁死。正式安装包前后端同包发布，不会走到这里。
-      onDoneRef.current();
+      finish();
       return;
     }
     if (isLicenseUsable(next)) {
-      onDoneRef.current();
+      finish();
       return;
     }
     setStatus(next);
@@ -212,7 +252,7 @@ export default function ActivationGate({ onDone }: { onDone: () => void }) {
     if (next.state === "unactivated" || next.state === "invalid") {
       void tryRestore();
     }
-  }, [tryRestore]);
+  }, [tryRestore, finish]);
 
   useEffect(() => {
     void check();
@@ -251,9 +291,11 @@ export default function ActivationGate({ onDone }: { onDone: () => void }) {
       call: () => Promise<InvokeResult<LicenseStatus>>,
       fallbackError: string,
     ) => {
+      manualActionRef.current = true;
       setBusyAction(action);
       setError("");
       const result = await call();
+      if (!mountedRef.current) return;
       setBusyAction(null);
       if (!result.ok) {
         setError(result.error);
@@ -261,14 +303,14 @@ export default function ActivationGate({ onDone }: { onDone: () => void }) {
       }
       const next = asLicenseStatus(result.data);
       if (next && isLicenseUsable(next)) {
-        onDoneRef.current();
+        finish();
         return;
       }
       // 命令成功但状态仍不可用（如激活码无效）：把最新状态与说明落到面板上。
       if (next) setStatus(next);
       setError(next?.message || fallbackError);
     },
-    [],
+    [finish],
   );
 
   const activate = useCallback(() => {
@@ -303,7 +345,10 @@ export default function ActivationGate({ onDone }: { onDone: () => void }) {
 
   const copyDeviceId = useCallback(async () => {
     if (!deviceText) return;
+    // 先复位再复制：连点也能重新触发「已复制」，并重置复位计时。
+    setCopied(false);
     const ok = await copyToClipboard(deviceText);
+    if (!mountedRef.current) return;
     if (ok) {
       setCopied(true);
       setError("");
@@ -373,10 +418,20 @@ export default function ActivationGate({ onDone }: { onDone: () => void }) {
             aria-label="激活码"
             onChange={(event) => {
               // 激活码大小写不敏感，统一转大写；不带横线也接受，由后端归一化。
-              setCode(event.target.value.toUpperCase());
+              // IME 组合期间保持原样：改写 value 会打断输入法的候选流程。
+              const value = event.target.value;
+              setCode(composingRef.current ? value : value.toUpperCase());
+            }}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={(event) => {
+              composingRef.current = false;
+              setCode(event.currentTarget.value.toUpperCase());
             }}
             onKeyDown={(event) => {
-              if (event.key === "Enter") activate();
+              // 组合输入中的 Enter 是「上屏候选」，不能当作提交。
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) activate();
             }}
           />
           <button

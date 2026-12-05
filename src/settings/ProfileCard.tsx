@@ -16,6 +16,18 @@ type Props = {
 type ImportField = "resume" | "projects";
 
 /**
+ * 发起整理时的表单快照，用于识别「整理期间用户改过东西」。
+ *
+ * `resume` / `projects` 只在「用当前资料整理」时记录：选文件整理的结果基于
+ * 磁盘文档，与文本框无关，不应因为用户顺手改简历就丢弃结果。
+ */
+type OrganizeSnapshot = {
+  profile: Settings["profile"];
+  resume?: string;
+  projects?: string;
+};
+
+/**
  * 字数统计。
  *
  * 可见数字每击键都更新（用户要即时反馈），但 `aria-live` 不能跟着每击键
@@ -153,10 +165,45 @@ export default function ProfileCard({ form, patch }: Props) {
   const [previewError, setPreviewError] = useState("");
   const [preview, setPreview] = useState<ProfileRetrieval | null>(null);
 
+  /**
+   * 最新表单值，每次渲染同步。
+   *
+   * 整理是几十秒的异步动作，期间用户仍可编辑事实与资料。响应落地前拿它与
+   * 发起时的快照比对，不一致就丢弃结果——否则会把这段时间里的编辑静默覆盖。
+   * 在渲染期同步（而不是 useEffect）是有意的：useEffect 提交后才跑，响应恰好
+   * 在提交前落地时比对会读到旧值、防线失效；渲染期同步最多把「未提交的渲染值」
+   * 当成最新，结果只是多丢弃一次（安全侧，不会丢用户数据）。
+   */
+  const latest = useRef({
+    profile: form.profile,
+    resume: form.resume,
+    projects: form.projects,
+  });
+  latest.current = {
+    profile: form.profile,
+    resume: form.resume,
+    projects: form.projects,
+  };
+
+  /** 预览请求序号：新请求发出后，旧响应（乱序返回）一律丢弃。 */
+  const previewSeq = useRef(0);
+
+  /**
+   * 档案变了，上一次预览的结论就不再成立（它基于旧的事实列表）。
+   * 清掉展示；在途响应由 `runPreview` 里的档案引用比对负责作废。
+   */
+  function invalidatePreview() {
+    setPreview(null);
+    setPreviewError("");
+  }
+
   /** 跑一次检索预览。纯本地字符串运算，不调模型。 */
   async function runPreview() {
     const question = previewQuestion.trim();
     if (!question) return;
+    const seq = previewSeq.current + 1;
+    previewSeq.current = seq;
+    const profileAtStart = form.profile;
     setPreviewing(true);
     setPreviewError("");
     try {
@@ -165,6 +212,10 @@ export default function ProfileCard({ form, patch }: Props) {
         profile: form.profile,
         question,
       });
+      // 又发起了新的预览：本次响应已过期，乱序返回时不能覆盖新结果。
+      if (seq !== previewSeq.current) return;
+      // 档案在预览期间被改过：结论基于旧档案，展示出来会误导命中判断。
+      if (latest.current.profile !== profileAtStart) return;
       if (!result.ok) {
         setPreview(null);
         setPreviewError(`预览失败：${result.error}`);
@@ -172,10 +223,12 @@ export default function ProfileCard({ form, patch }: Props) {
       }
       setPreview(result.data);
     } catch (error) {
+      if (seq !== previewSeq.current) return;
+      if (latest.current.profile !== profileAtStart) return;
       setPreview(null);
       setPreviewError(`预览失败：${describeError(error)}`);
     } finally {
-      setPreviewing(false);
+      if (seq === previewSeq.current) setPreviewing(false);
     }
   }
 
@@ -194,6 +247,7 @@ export default function ProfileCard({ form, patch }: Props) {
       item === fact ? { ...item, ...next, text: text.trim() } : item,
     );
     patch({ profile: { ...form.profile, facts } });
+    invalidatePreview();
   }
 
   /** 删一条事实。删光则整个档案置空，退回「整段发送」路径。 */
@@ -202,6 +256,7 @@ export default function ProfileCard({ form, patch }: Props) {
     // 删的正好是正在编辑的那条：关掉编辑器；删别的条目时编辑态跟着对象走，
     // 不会因为下标前移而串到另一条档案上。
     if (editingFact === fact) setEditingFact(null);
+    invalidatePreview();
     const facts = form.profile.facts.filter((item) => item !== fact);
     if (facts.length === 0) {
       patch({ profile: null });
@@ -212,10 +267,31 @@ export default function ProfileCard({ form, patch }: Props) {
   }
 
   /**
+   * 重新整理会整体替换档案（包括用户逐条改过 / 删过的事实），且无法撤销。
+   * 已有档案时先确认，避免一次误点丢掉手工修订；没有档案时不用问。
+   */
+  function confirmReplaceProfile(): boolean {
+    if (!form.profile) return true;
+    return window.confirm(
+      `重新整理会覆盖当前档案（${form.profile.facts.length} 条事实，包含你手动修改过的内容），确定继续吗？`,
+    );
+  }
+
+  /**
    * 两个整理入口（选文档 / 用当前资料）共用的结果处理：失败与空档案都给出
    * 明确提示；成功则 patch 进表单，并提醒「保存全部配置」才落盘。
+   *
+   * ## 为什么带快照
+   *
+   * 整理是模型调用，可能几十秒。请求期间用户仍可编辑事实、改资料——直接
+   * patch 会把这段时间里的编辑静默覆盖（整理结果基于旧内容，用户的新编辑
+   * 消失）。响应落地前与发起时的快照比对，不一致就丢弃结果并说明原因：
+   * 宁可让用户再点一次，也不能无声吞掉编辑。
    */
-  function applyOrganizeResult(result: InvokeResult<Settings["profile"]>): void {
+  function applyOrganizeResult(
+    result: InvokeResult<Settings["profile"]>,
+    snapshot: OrganizeSnapshot,
+  ): void {
     if (!result.ok) {
       setOrganizeStatus(`整理失败：${result.error}`);
       return;
@@ -225,6 +301,18 @@ export default function ProfileCard({ form, patch }: Props) {
       setOrganizeStatus("整理失败：模型没有返回可解析的事实。");
       return;
     }
+    const current = latest.current;
+    const editedDuringOrganize =
+      current.profile !== snapshot.profile ||
+      (snapshot.resume !== undefined && current.resume !== snapshot.resume) ||
+      (snapshot.projects !== undefined && current.projects !== snapshot.projects);
+    if (editedDuringOrganize) {
+      setOrganizeStatus(
+        `整理已完成（${profile.facts.length} 条事实），但整理期间档案或资料被修改，结果未覆盖你当前的编辑；如需按最新内容整理，请再点一次。`,
+      );
+      return;
+    }
+    invalidatePreview();
     patch({ profile });
     setOrganizeStatus(
       `已整理出 ${profile.facts.length} 条事实。记得点底部「保存全部配置」写入磁盘。`,
@@ -243,6 +331,11 @@ export default function ProfileCard({ form, patch }: Props) {
       setOrganizeStatus("纯浏览器预览无法打开文件对话框；安装版可直接整理。");
       return;
     }
+    if (!confirmReplaceProfile()) {
+      setOrganizeStatus("已取消整理，当前档案保持不变。");
+      return;
+    }
+    const snapshot: OrganizeSnapshot = { profile: form.profile };
     setOrganizing("files");
     setOrganizeStatus("");
     try {
@@ -265,6 +358,7 @@ export default function ProfileCard({ form, patch }: Props) {
         await safeInvoke<Settings["profile"]>("organize_profile", {
           documents: paths,
         }),
+        snapshot,
       );
     } catch (error) {
       setOrganizeStatus(`整理失败：${describeError(error)}`);
@@ -289,6 +383,15 @@ export default function ProfileCard({ form, patch }: Props) {
       { name: "项目资料", text: form.projects },
     ].filter((doc) => doc.text.trim().length > 0);
     if (inlineDocuments.length === 0) return;
+    if (!confirmReplaceProfile()) {
+      setOrganizeStatus("已取消整理，当前档案保持不变。");
+      return;
+    }
+    const snapshot: OrganizeSnapshot = {
+      profile: form.profile,
+      resume: form.resume,
+      projects: form.projects,
+    };
     setOrganizing("form");
     setOrganizeStatus("正在整理当前资料…（模型调用，可能需要几十秒）");
     try {
@@ -297,6 +400,7 @@ export default function ProfileCard({ form, patch }: Props) {
           documents: [],
           inlineDocuments,
         }),
+        snapshot,
       );
     } catch (error) {
       setOrganizeStatus(`整理失败：${describeError(error)}`);
@@ -325,6 +429,21 @@ export default function ProfileCard({ form, patch }: Props) {
         ],
       });
       if (typeof selected !== "string") return;
+      const fieldLabel = field === "resume" ? "简历" : "项目资料";
+      // 覆盖确认：目标框里已有内容时先问一句，避免误点导入把手工维护的文本
+      // 整段换掉。用 latest 而不是闭包里的 form：文件对话框打开期间用户仍可能
+      // 在文本框里输入，按旧值判断会漏掉这段新内容。
+      const currentText =
+        field === "resume" ? latest.current.resume : latest.current.projects;
+      if (currentText.trim() !== "") {
+        const confirmed = window.confirm(
+          `导入会覆盖当前「${fieldLabel}」的内容，确定继续吗？`,
+        );
+        if (!confirmed) {
+          setStatus("已取消导入，原内容保持不变。");
+          return;
+        }
+      }
       const result = await safeInvoke<string>("import_document_text", {
         path: selected,
       });
@@ -332,7 +451,14 @@ export default function ProfileCard({ form, patch }: Props) {
         setStatus(`导入失败：${result.error}`);
         return;
       }
-      const fullText = result.data.trim();
+      const fullText =
+        typeof result.data === "string" ? result.data.trim() : "";
+      // 后端对空文件 / 提取不到文字会直接报错，这里再兜一层：契约漂移或解码后
+      // 只剩空白时，「成功导入空内容」会清空用户原文——按失败处理并保留原内容。
+      if (!fullText) {
+        setStatus("导入失败：文件里没有可导入的文字（空文件或无法提取文本）。");
+        return;
+      }
       const clipped =
         fullText.length > IMPORT_LIMIT
           ? `${fullText.slice(0, IMPORT_LIMIT)}\n（导入内容超过 ${IMPORT_LIMIT} 字，已截断）`
@@ -412,12 +538,15 @@ export default function ProfileCard({ form, patch }: Props) {
           <CharCount label="项目资料" value={form.projects.length} limit={IMPORT_LIMIT} />
         </div>
 
-        {status && <p className={statusToneClass(deriveStatusTone(status))}>{status}</p>}
         <p className="muted small">
           导入的文件只在本机解析（PDF / Word 文本提取全部离线完成），资料不会上传到
           除你所选模型接口以外的任何地方。
         </p>
       </div>
+
+      {/* 导入状态放在两个字段组之外：导入简历时消息显示在「项目资料」组里会
+          让人以为出错的是项目资料那一栏。 */}
+      {status && <p className={statusToneClass(deriveStatusTone(status))}>{status}</p>}
 
       {/* 整理：把简历 / 项目资料（或另选文档）压成可检索的紧凑档案。
           为什么值得单独一步——见 docs：不整理时简历+项目各最多 25000 字每次请求
@@ -452,6 +581,7 @@ export default function ProfileCard({ form, patch }: Props) {
               type="button"
               className="ghost"
               onClick={() => {
+                invalidatePreview();
                 patch({ profile: null });
                 setOrganizeStatus("已清除档案；之后按「简历 / 项目资料」整段发送。");
               }}

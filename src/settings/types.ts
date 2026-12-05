@@ -75,6 +75,19 @@ export type ProfileRetrieval = {
 /** QA 块类型：与 Rust 侧 `QaChunkType` 对应。`checklist` / `header` 是常驻块（固定注入、不检索）。 */
 export type QaChunkType = "qa_pair" | "checklist" | "header";
 
+/**
+ * 题库解析一致性统计（与 Rust 侧 `QaParseStats` 一一对应，camelCase）。
+ *
+ * 解析器切块出错时不会报错，只会安静地切出错误的块；这组统计是界面上
+ * 「提示用户检查源文档格式」的唯一依据（编号断点、空答案比例）。
+ */
+export type QaParseStats = {
+  numberingContinuous: boolean;
+  numberingGaps: number;
+  emptyAnswers: number;
+  emptyAnswerRatio: number;
+};
+
 /** 一个 QA 块：一问一答，或常驻的检查清单 / 整理原则。 */
 export type QaChunk = {
   docId: string;
@@ -94,6 +107,8 @@ export type QaLibrary = {
   docId: string;
   sourceFile: string;
   chunks: QaChunk[];
+  /** 解析一致性统计；旧库文件没有该字段时后端补默认值（视为连续、无空答案）。 */
+  parseStats: QaParseStats;
 };
 
 /** QA 检索预览结果：与 Rust 侧 `QaRetrieval` 对应（常驻 + 命中两段式）。 */
@@ -114,6 +129,8 @@ export type QaLibrarySummary = {
   headerCount: number;
   alwaysChars: number;
   totalChars: number;
+  /** 解析一致性统计（编号连续性 / 空答案比例），界面据此提示检查源文档。 */
+  parseStats: QaParseStats;
 };
 
 /** 面试题文件导入结果：摘要 + 解析出的库（表单持有，确认后保存落盘）。 */

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -96,6 +96,21 @@ const LIBRARY = {
 const IMPORT_RESULT = {
   summary: SUMMARY,
   library: LIBRARY,
+  previousStale: null,
+};
+
+const SUMMARY_B = {
+  ...SUMMARY,
+  docId: "另一份题库",
+  sourceFile: "另一份题库.txt",
+  sourcePath: "E:\\资料\\另一份题库.txt",
+  chunkCount: 99,
+  qaPairCount: 97,
+};
+
+const IMPORT_RESULT_B = {
+  summary: SUMMARY_B,
+  library: { ...LIBRARY, docId: "另一份题库", sourceFile: "另一份题库.txt" },
   previousStale: null,
 };
 
@@ -238,10 +253,27 @@ describe("QaLibraryCard —— 导入", () => {
     await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
     expect(screen.getByRole("button", { name: "解析中…" })).toBeDisabled();
 
-    release({ ok: true, data: IMPORT_RESULT });
+    release(IMPORT_RESULT);
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "导入面试题文档" })).toBeEnabled();
     });
+    expect(screen.getByRole("button", { name: "保存题库" })).toBeInTheDocument();
+  });
+
+  it("后端返回的题库数据不完整或为空：按导入失败处理，不持有坏数据", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "E:\\资料\\坏.json";
+    backend.state.importResult = { summary: null, library: null, previousStale: null };
+    renderCard();
+
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/导入失败：后端返回的题库数据不完整或为空/),
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: "保存题库" })).not.toBeInTheDocument();
   });
 
   it("后端解析失败：状态带「导入失败：」前缀，不展示保存按钮", async () => {
@@ -415,5 +447,218 @@ describe("QaLibraryCard —— 检索预览", () => {
   it("问题为空时预览按钮禁用", () => {
     renderCard();
     expect(screen.getByRole("button", { name: "预览" })).toBeDisabled();
+  });
+});
+
+describe("QaLibraryCard —— 重复导入与失败状态一致性", () => {
+  it("再次导入失败时保留之前导入的题库（保存按钮不消失）", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "E:\\资料\\a.txt";
+    renderCard();
+
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "保存题库" })).toBeInTheDocument();
+    });
+
+    backend.state.importError = "这份文件里没有解析出任何问答块";
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/导入失败：这份文件里没有解析出任何问答块/),
+      ).toBeInTheDocument();
+    });
+    // 失败不能把之前已解析、尚未保存的库扔掉。
+    expect(screen.getByText(/已保留之前导入的题库：135 块/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存题库" })).toBeInTheDocument();
+  });
+
+  it("已有未保存题库时再次导入先确认；取消则保留当前库", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "E:\\资料\\a.txt";
+    renderCard();
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "保存题库" })).toBeInTheDocument();
+    });
+
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    backend.state.importResult = IMPORT_RESULT_B;
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+
+    await waitFor(() => {
+      expect(confirmSpy).toHaveBeenCalledWith(
+        expect.stringContaining("尚未保存的题库（135 块）"),
+      );
+    });
+    expect(
+      screen.getByText(/已取消导入，保留当前题库（135 块）/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/共 99 块/)).not.toBeInTheDocument();
+    confirmSpy.mockRestore();
+  });
+
+  it("确认后替换为新库", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "E:\\资料\\a.txt";
+    renderCard();
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "保存题库" })).toBeInTheDocument();
+    });
+
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    backend.state.importResult = IMPORT_RESULT_B;
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/共 99 块/)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/已取消导入/)).not.toBeInTheDocument();
+    confirmSpy.mockRestore();
+  });
+
+  it("已保存的库再导入不弹确认（磁盘上已有副本）", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "E:\\资料\\a.txt";
+    renderCard();
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "保存题库" })).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: "保存题库" }));
+    await waitFor(() => {
+      expect(screen.getByText(/已保存 135 块到/)).toBeInTheDocument();
+    });
+
+    const confirmSpy = vi.spyOn(window, "confirm");
+    backend.state.importResult = IMPORT_RESULT_B;
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/共 99 块/)).toBeInTheDocument();
+    });
+    expect(confirmSpy).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
+  });
+});
+
+describe("QaLibraryCard —— 导入 / 保存互斥的忙碌态", () => {
+  it("保存期间导入按钮禁用", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "E:\\资料\\a.txt";
+    renderCard();
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "保存题库" })).toBeInTheDocument();
+    });
+
+    let release!: (value: unknown) => void;
+    backend.state.saveResult = new Promise((resolve) => {
+      release = resolve;
+    });
+    await user.click(screen.getByRole("button", { name: "保存题库" }));
+
+    expect(screen.getByRole("button", { name: "保存中…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "导入面试题文档" })).toBeDisabled();
+
+    release(SAVE_RESULT);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "保存题库" })).toBeEnabled();
+    });
+  });
+
+  it("导入期间保存按钮禁用", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "E:\\资料\\a.txt";
+    renderCard();
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "保存题库" })).toBeInTheDocument();
+    });
+
+    let release!: (value: unknown) => void;
+    backend.state.importResult = new Promise((resolve) => {
+      release = resolve;
+    });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+
+    expect(screen.getByRole("button", { name: "解析中…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存题库" })).toBeDisabled();
+
+    release(IMPORT_RESULT);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "导入面试题文档" })).toBeEnabled();
+    });
+    confirmSpy.mockRestore();
+  });
+});
+
+describe("QaLibraryCard —— 预览失效与乱序", () => {
+  it("导入新库后旧预览结果清空", async () => {
+    const user = userEvent.setup();
+    renderCard();
+    await user.type(screen.getByLabelText("QA 检索预览问题"), "接口测试的流程");
+    await user.click(screen.getByRole("button", { name: "预览" }));
+    await waitFor(() => {
+      expect(screen.getByText(/这个问题会注入/)).toBeInTheDocument();
+    });
+
+    dialog.state.nextSelection = "E:\\资料\\另一份题库.txt";
+    backend.state.importResult = IMPORT_RESULT_B;
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+    await waitFor(() => {
+      expect(screen.getByText(/共 99 块/)).toBeInTheDocument();
+    });
+
+    expect(screen.queryByText(/这个问题会注入/)).not.toBeInTheDocument();
+  });
+
+  it("预览期间导入新库：旧预览响应被丢弃", async () => {
+    const user = userEvent.setup();
+    let release!: (value: unknown) => void;
+    backend.state.previewResult = new Promise((resolve) => {
+      release = resolve;
+    });
+    renderCard();
+    await user.type(screen.getByLabelText("QA 检索预览问题"), "接口测试的流程");
+    await user.click(screen.getByRole("button", { name: "预览" }));
+
+    dialog.state.nextSelection = "E:\\资料\\另一份题库.txt";
+    backend.state.importResult = IMPORT_RESULT_B;
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+    await waitFor(() => {
+      expect(screen.getByText(/共 99 块/)).toBeInTheDocument();
+    });
+
+    await act(async () => {
+      release(PREVIEW_RESULT);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "预览" })).toBeEnabled();
+    });
+    expect(screen.queryByText(/这个问题会注入/)).not.toBeInTheDocument();
+  });
+
+  it("保存成功后「当前持有」提示改为已写入磁盘", async () => {
+    const user = userEvent.setup();
+    dialog.state.nextSelection = "E:\\资料\\a.txt";
+    renderCard();
+    await user.click(screen.getByRole("button", { name: "导入面试题文档" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "保存题库" })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "保存题库" }));
+    await waitFor(() => {
+      expect(screen.getByText(/已保存 135 块到/)).toBeInTheDocument();
+    });
+
+    expect(screen.getByText(/已写入磁盘，参与装配/)).toBeInTheDocument();
+    expect(
+      screen.queryByText(/点「保存题库」写入磁盘后才会参与装配/),
+    ).not.toBeInTheDocument();
   });
 });

@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -176,6 +176,16 @@ describe("SessionCard —— 开始/结束按钮", () => {
     expect(screen.getByRole("button", { name: "正在结束…" })).toBeDisabled();
   });
 
+  it("busyAction=stop：开始按钮保持「开始面试」，不显示误导性的「启动中…」", () => {
+    // 回归：结束流程里开始按钮曾一律显示「启动中…」——实际没有任何启动在进行，
+    // 文案与真实操作相反。
+    render(
+      <SessionCard control={makeControl({ busy: true, busyAction: "stop", running: true })} />,
+    );
+    expect(screen.getByRole("button", { name: "开始面试" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "启动中…" })).not.toBeInTheDocument();
+  });
+
   it("error 后开始按钮改为「重新开始面试」", () => {
     render(<SessionCard control={makeControl({ state: "error", error: "启动失败" })} />);
     expect(screen.getByRole("button", { name: "重新开始面试" })).toBeEnabled();
@@ -246,6 +256,60 @@ describe("SessionCard —— 手动提问（绕开语音识别的兜底）", () 
     // 按钮在空白输入时是禁用的，直接回车也应被前端拦住
     await user.type(input, "{Enter}");
     expect(askCalls()).toHaveLength(0);
+  });
+
+  it("中文输入法组词中按回车不提交（否则会把半截问题发出去）", async () => {
+    // 回归：拼音输入法里回车是「确认候选词」，不是「提交」。旧实现只判
+    // key === "Enter"，组词中一回车就发出半截文本，还把输入框清空了。
+    const user = userEvent.setup();
+    const { askCalls } = renderCard({ state: "listening", running: true });
+    const input = screen.getByLabelText("要回答的问题");
+    await user.type(input, "请介绍");
+    const settle = () =>
+      act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+    // isComposing（Chromium/Firefox 组词中的标准标记）
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    await settle();
+    expect(askCalls()).toHaveLength(0);
+    expect(input).toHaveValue("请介绍");
+
+    // keyCode 229（组词中按键的兼容标记）
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    await settle();
+    expect(askCalls()).toHaveLength(0);
+    expect(input).toHaveValue("请介绍");
+
+    // 组词结束后的普通回车仍然提交
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => {
+      expect(askCalls()).toHaveLength(1);
+    });
+    expect(askCalls()[0].args).toEqual({ question: "请介绍" });
+  });
+
+  it("ready / connected 也是运行中：手动提问可用，不显示「开始面试后才能提问」", async () => {
+    // 回归：共享状态机（isSessionActive）把 ready/connected 算作活跃，
+    // 卡片却只认 listening——会话在跑、输入框却是禁用的。
+    const user = userEvent.setup();
+    const { askCalls } = renderCard({ state: "ready", running: true });
+    const input = screen.getByLabelText("要回答的问题");
+    expect(input).toBeEnabled();
+    expect(screen.queryByText("开始面试后才能提问。")).not.toBeInTheDocument();
+
+    await user.type(input, "还有一轮吗");
+    await user.click(screen.getByRole("button", { name: "提问" }));
+    await waitFor(() => {
+      expect(askCalls()).toHaveLength(1);
+    });
+  });
+
+  it("connecting 仍不可提问：引擎未就绪，提示文案说明启动完成后才行", () => {
+    renderCard({ state: "connecting", running: true });
+    expect(screen.getByLabelText("要回答的问题")).toBeDisabled();
+    expect(screen.getByText("会话启动完成后才能提问。")).toBeInTheDocument();
   });
 });
 

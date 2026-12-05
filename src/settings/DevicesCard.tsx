@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { describeError } from "../lib/tauri";
 import type { AudioDevice, Settings } from "./types";
 
 type Props = {
@@ -19,6 +20,10 @@ export default function DevicesCard({ form, loaded, patch, loadDevices }: Props)
   const [loading, setLoading] = useState(false);
   const attempted = useRef(false);
 
+  // 电话模式只采麦克风（与 SessionCard 的说明、Rust 的 AudioMode::Phone 同口径）：
+  // 系统输出不参与采集，本卡不能继续宣称「双通道 + loopback」。
+  const phoneMode = form.interviewMode === "phone";
+
   // 已保存的设备 id 暂时不在列表里（未插拔/后端未接线）时保留可见项。
   const micMissing = form.micDevice !== "" && !inputs.some((d) => d.id === form.micDevice);
   const outputMissing =
@@ -27,11 +32,21 @@ export default function DevicesCard({ form, loaded, patch, loadDevices }: Props)
   // 稳定引用：effect 与按钮共用，避免 exhaustive-deps 缺 refresh 的 stale 闭包。
   const refresh = useCallback(async () => {
     setLoading(true);
-    const result = await loadDevices();
-    setInputs(result.inputs);
-    setOutputs(result.outputs);
-    setError(result.error ? `读取设备失败：${result.error}` : "");
-    setLoading(false);
+    // 重试时先清掉旧错误：否则错误分支优先于 loading 分支，界面一直挂着
+    // 上一次的报错，看不到「正在检测」。
+    setError("");
+    try {
+      const result = await loadDevices();
+      setInputs(result.inputs);
+      setOutputs(result.outputs);
+      setError(result.error ? `读取设备失败：${result.error}` : "");
+    } catch (failure) {
+      // loadDevices 的契约是「不抛异常」，但它是外部注入的 prop：真抛了也必须
+      // 把 loading 收回来，否则按钮永远停在「检测中…」且永久禁用。
+      setError(`读取设备失败：${describeError(failure)}`);
+    } finally {
+      setLoading(false);
+    }
   }, [loadDevices]);
 
   useEffect(() => {
@@ -101,7 +116,9 @@ export default function DevicesCard({ form, loaded, patch, loadDevices }: Props)
           <span className="settings-kv-key">输出通道</span>
           <span className="settings-kv-val settings-mono">{outputs.length}</span>
           <span className="settings-kv-key">采集方式</span>
-          <span className="settings-kv-val">双通道（麦克风 + loopback）</span>
+          <span className="settings-kv-val">
+            {phoneMode ? "单通道（仅麦克风）" : "双通道（麦克风 + loopback）"}
+          </span>
         </div>
 
         {error ? (
@@ -135,8 +152,9 @@ export default function DevicesCard({ form, loaded, patch, loadDevices }: Props)
           </div>
         ) : (
           <p className="muted small">
-            选择后记得点「保存全部配置」。系统输出走 loopback 采集，对方的声音来自这里。
-            双通道电平条在浮层底部实时跳动才算通过。
+            {phoneMode
+              ? "电话模式只采集麦克风，系统输出不参与采集。选择后记得点「保存全部配置」。浮层底部的麦克风电平条实时跳动才算通过。"
+              : "选择后记得点「保存全部配置」。系统输出走 loopback 采集，对方的声音来自这里。双通道电平条在浮层底部实时跳动才算通过。"}
             <br />
             设备在会话开始的那一刻固定：面试进行中改这里不会切到新设备，结束后重新
             开始面试才生效。中途插拔设备导致采集中断时，会话会自动结束并提示。

@@ -47,6 +47,18 @@ export function useSettingsForm(sessionRunning = false) {
   // 同一个事件循环里拿到的就是最新值（effect 会被推迟到下一个任务）。
   const providerRef = useRef<Settings["provider"]>(form.provider);
   providerRef.current = form.provider;
+  // 最新表单快照：保存/测试要先等钥匙串与后端（几十毫秒到几百毫秒），回来时
+  // 用户可能已经继续编辑。组装保存载荷、回写规范化值都以**发送这一刻**的表单
+  // 为准，否则旧快照会把用户刚改的值覆盖掉（界面看起来保存成功，落盘的是旧值）。
+  const formRef = useRef<Settings>(form);
+  formRef.current = form;
+  // 最新 Key 输入：保存/测试期间用户可能重新粘贴了另一把 Key，清空只能针对
+  // 「已经提交的那一份」，不能把新粘的也一并清掉。
+  const apiKeyRef = useRef(apiKey);
+  apiKeyRef.current = apiKey;
+  // 当前在途的 loadModels 请求序号：旧请求晚到时只丢弃自己的结果，不能把仍在
+  // 途的新请求的 busy / action 一起清掉（否则按钮提前解禁、阶段文案错乱）。
+  const modelsAction = useRef(0);
 
   useEffect(() => {
     let disposed = false;
@@ -115,7 +127,9 @@ export function useSettingsForm(sessionRunning = false) {
   async function hasKeyFor(provider: Settings["provider"]): Promise<boolean> {
     const saved = await safeInvoke<unknown>("has_api_key", { provider });
     const present = saved.ok && saved.data === true;
-    setKeySaved(present);
+    // 查询期间可能已经切了协议：旧协议的结果不能写到新协议的 UI 上，
+    // 否则新协议的面板会显示「已保存」，开始面试才发现没有 Key。
+    if (providerRef.current === provider) setKeySaved(present);
     return present;
   }
 
@@ -125,6 +139,8 @@ export function useSettingsForm(sessionRunning = false) {
     setStatus("");
     // 本次保存针对的协议；期间切协议后不能再把 Key/状态写到新协议头上。
     const providerAtStart = form.provider;
+    // 发起时的快照：期间切了协议就用它（不能把新协议的表单按旧协议发出去）。
+    const formAtStart = form;
     try {
       // 表单里填了 Key 就随「保存全部配置」一并保存，避免用户以为还要
       // 单独点一个 Key 保存按钮（该按钮已移除）。
@@ -138,14 +154,35 @@ export function useSettingsForm(sessionRunning = false) {
           setStatus(`保存 API Key 失败：${savedKey.error}`);
           return false;
         }
-        // 期间切了协议：输入框里现在可能是新协议刚粘的 Key，不能清。
-        if (providerRef.current === providerAtStart) setApiKey("");
+        if (providerRef.current === providerAtStart) {
+          // Key 已经落钥匙串：即便随后 save_settings 失败，Key 徽标也不能
+          // 还显示「未保存」——那会让用户以为要重填 Key。
+          setKeySaved(true);
+          // 只清「提交的那一份」：期间用户粘了新 Key 就保留；切了协议时
+          // 输入框里是新协议的 Key，更不能清。
+          if (apiKeyRef.current.trim() === pendingKey) setApiKey("");
+        }
       }
+      // 以「发送这一刻」的表单为准：等待钥匙串期间用户改了 Base URL / 模型，
+      // 随本次保存一并落盘，避免界面显示已保存、磁盘却还是旧值。期间切了
+      // 协议则保持发起时的快照（新协议的表单尚未保存，也不能按旧协议发出去）。
+      const formAtSend =
+        providerRef.current === providerAtStart ? formRef.current : formAtStart;
       const settings: Settings = {
-        ...form,
-        baseUrl: normalizeBaseUrl(form.baseUrl, form.provider) || form.baseUrl,
+        ...formAtSend,
+        baseUrl:
+          normalizeBaseUrl(formAtSend.baseUrl, providerAtStart) ||
+          formAtSend.baseUrl,
       };
-      if (settings.baseUrl !== form.baseUrl) patch({ baseUrl: settings.baseUrl });
+      // 回写规范化结果的前提：协议没切，且 Base URL 仍是刚才规范化的那一份
+      // （期间用户改了就不能用旧结果覆盖他的输入）。
+      if (
+        settings.baseUrl !== formAtSend.baseUrl &&
+        providerRef.current === providerAtStart &&
+        formRef.current.baseUrl === formAtSend.baseUrl
+      ) {
+        patch({ baseUrl: settings.baseUrl });
+      }
       const result = await safeInvoke("save_settings", { settings });
       if (!result.ok) {
         // 后端 save_settings 的所有错误都以「保存配置失败：」开头，
@@ -153,18 +190,20 @@ export function useSettingsForm(sessionRunning = false) {
         setStatus(result.error);
         return false;
       }
-      if (providerRef.current !== providerAtStart) {
-        setStatus(
-          `已按「${providerLabel(providerAtStart)}」保存配置；期间切换了协议，当前协议尚未保存，请再点一次「保存全部配置」。`,
-        );
-        return true;
-      }
       const present = await hasKeyFor(providerAtStart);
       // 会话在跑时明确说明「本场不生效」：settings 在 start_session 时已快照，
       // 改代理/模型/协议只影响下一次会话。不说清楚，用户会以为保存失败。
       const lateNote = sessionRunning
         ? "；代理、模型、协议与音频设备对正在进行的这场面试不生效（会话启动时已固定），结束后重新开始面试才用新配置"
         : "";
+      // 协议可能在 save_settings 或复查 Key 的等待期间被切走：本条提示针对
+      // 发起时的协议，不能声称「当前协议已保存」。
+      if (providerRef.current !== providerAtStart) {
+        setStatus(
+          `已按「${providerLabel(providerAtStart)}」保存配置；期间切换了协议，当前协议尚未保存，请再点一次「保存全部配置」。`,
+        );
+        return true;
+      }
       setStatus(
         present
           ? `配置已保存${lateNote}。`
@@ -182,6 +221,7 @@ export function useSettingsForm(sessionRunning = false) {
     setAction("models");
     setStatus("");
     const requestId = ++modelsRequest.current;
+    modelsAction.current = requestId;
     try {
       // 用当前表单（含未保存的 baseUrl / Key）直接拉取，不需要先保存。
       const pendingKey = apiKey.trim();
@@ -220,8 +260,12 @@ export function useSettingsForm(sessionRunning = false) {
           : "接口没有返回可用模型，请手动填写模型名",
       );
     } finally {
-      setBusy(false);
-      setAction("");
+      // 只有「最新一次」loadModels 才能复位 busy/action：旧请求晚到时如果直接
+      // 复位，仍在途的新请求会被误标成空闲（按钮提前解禁、阶段文案消失）。
+      if (modelsAction.current === requestId) {
+        setBusy(false);
+        setAction("");
+      }
     }
   }
 
@@ -271,9 +315,23 @@ export function useSettingsForm(sessionRunning = false) {
           key: pendingKey,
         });
         if (savedKey.ok) {
-          setApiKey("");
+          // 保存 Key 也可能很慢：只清「提交的那一份」，期间用户重新粘的
+          // Key、或切协议后粘的新 Key 都必须保留。
+          if (
+            providerRef.current === providerAtStart &&
+            apiKeyRef.current.trim() === pendingKey
+          ) {
+            setApiKey("");
+          }
           await hasKeyFor(providerAtStart);
-          setStatus(`连接成功，模型：${model}；API Key 已保存`);
+          if (providerRef.current !== providerAtStart) {
+            // 等待期间切了协议：Key 保存到了发起测试的协议，当前协议没有。
+            setStatus(
+              `连接成功，模型：${model}；API Key 已保存到「${providerLabel(providerAtStart)}」。期间切换了协议，当前协议未保存 Key。`,
+            );
+          } else {
+            setStatus(`连接成功，模型：${model}；API Key 已保存`);
+          }
           return { text, model };
         }
         setStatus(`连接成功，模型：${model}；但保存 API Key 失败：${savedKey.error}`);

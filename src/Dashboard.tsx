@@ -1,4 +1,12 @@
-import { Fragment, memo, useCallback, useEffect, useState, type ReactNode } from "react";
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import BehaviorCard from "./settings/BehaviorCard";
 import DevicesCard from "./settings/DevicesCard";
 import ModelCard from "./settings/ModelCard";
@@ -137,7 +145,10 @@ const MemoSessionCard = memo(SessionCard, (prev, next) =>
 const MemoDevicesCard = memo(DevicesCard, (prev, next) =>
   prev.loaded === next.loaded &&
   prev.form.micDevice === next.form.micDevice &&
-  prev.form.outputDevice === next.form.outputDevice,
+  prev.form.outputDevice === next.form.outputDevice &&
+  // 电话模式只采麦克风：卡片里的「采集方式」与说明文案都跟着它切换，
+  // 漏比这一项会导致切模式后设备卡仍宣称「双通道 + loopback」。
+  prev.form.interviewMode === next.form.interviewMode,
 );
 
 const MemoProfileCard = memo(ProfileCard, (prev, next) =>
@@ -321,6 +332,18 @@ export default function Dashboard() {
   // 说出来，否则用户会以为「保存没用」。
   const form = useSettingsForm(session.state === "listening" || session.state === "connecting");
 
+  /**
+   * 最新表单快照（含 hook 返回的全部回调）。
+   *
+   * 交给 memo 卡片的函数类 props 不参与比较（见 MemoModelCard）：若回调直接
+   * 闭包 `form`，用户改了「未参与比较」的字段（如代理模式/代理地址）后点
+   * 「测试连接」/「刷新模型」，卡片手里还是旧闭包，请求会带着旧代理配置发出去。
+   * 这里用 ref 持有最新返回值，回调本身保持稳定——memo 既不拦新数据，也不
+   * 因为回调换引用而全量重渲染。
+   */
+  const latestForm = useRef(form);
+  latestForm.current = form;
+
   // 配置文件损坏：用 banner 明确告诉用户。
   //
   // 后端在 `AppState::new` 阶段就读配置（那时日志还没初始化），损坏的文件会被
@@ -423,12 +446,20 @@ export default function Dashboard() {
     applyTheme(form.form.theme);
   }, [form.form.theme]);
 
-  async function handleTest() {
+  /**
+   * 测试连接 / 刷新模型：经 latestForm 读取最新 hook 返回值（原因见上面的
+   * latestForm 注释）。回调保持稳定，memo 卡片不会拿着旧表单快照调后端。
+   */
+  const handleTest = useCallback(async () => {
     setTestAnswer("");
-    const response = await form.testConnection();
+    const response = await latestForm.current.testConnection();
     if (response) setTestAnswer(response.text);
     return response;
-  }
+  }, []);
+
+  const handleLoadModels = useCallback(() => {
+    void latestForm.current.loadModels();
+  }, []);
 
   const openLogDir = useCallback(async () => {
     const result = await safeInvoke("open_log_dir");
@@ -811,7 +842,7 @@ export default function Dashboard() {
                       onApiKey={form.setApiKey}
                       onPatch={form.patch}
                       onTest={handleTest}
-                      onLoadModels={() => void form.loadModels()}
+                      onLoadModels={handleLoadModels}
                     />
                   </div>
 

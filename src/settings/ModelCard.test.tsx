@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import ModelCard from "./ModelCard";
@@ -28,27 +28,42 @@ type CardProps = {
   onLoadModels?: () => void;
 };
 
+type TestResult = { text: string; model: string; error?: string };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 function renderCard(props: CardProps = {}) {
   const onApiKey = props.onApiKey ?? vi.fn();
   const onPatch = props.onPatch ?? vi.fn();
   const onTest = props.onTest ?? vi.fn(() => Promise.resolve({ text: "", model: "" }));
   const onLoadModels = props.onLoadModels ?? vi.fn();
-  const utils = render(
+  const element = (next: CardProps) => (
     <ModelCard
-      form={props.form ?? makeForm()}
-      apiKey={props.apiKey ?? ""}
-      keySaved={props.keySaved ?? false}
-      busy={props.busy ?? false}
-      action={props.action ?? ""}
-      answer={props.answer ?? ""}
-      models={props.models ?? []}
-      onApiKey={onApiKey}
-      onPatch={onPatch}
-      onTest={onTest}
-      onLoadModels={onLoadModels}
-    />,
+      form={next.form ?? makeForm()}
+      apiKey={next.apiKey ?? ""}
+      keySaved={next.keySaved ?? false}
+      busy={next.busy ?? false}
+      action={next.action ?? ""}
+      answer={next.answer ?? ""}
+      models={next.models ?? []}
+      onApiKey={next.onApiKey ?? onApiKey}
+      onPatch={next.onPatch ?? onPatch}
+      onTest={next.onTest ?? onTest}
+      onLoadModels={next.onLoadModels ?? onLoadModels}
+    />
   );
-  return { ...utils, onApiKey, onPatch, onTest, onLoadModels };
+  const utils = render(element(props));
+  /** 用同一棵组件树换一份 props：模拟用户改表单（状态保留，不会重挂载）。 */
+  const rerenderCard = (next: CardProps = {}) => utils.rerender(element(next));
+  return { ...utils, rerenderCard, onApiKey, onPatch, onTest, onLoadModels };
 }
 
 describe("ModelCard —— 当前生效概览", () => {
@@ -377,5 +392,70 @@ describe("ModelCard —— 测试连接失败要说明原因", () => {
     await user.click(screen.getByRole("button", { name: "测试连接" }));
     expect(await screen.findByText("连接成功")).toBeInTheDocument();
     expect(document.querySelector(".test-result-error")).toBeNull();
+  });
+});
+
+describe("ModelCard —— 测试结果只对测过的配置有效", () => {
+  it("测试成功后修改模型/协议：旧结果卡立即失效", async () => {
+    // 旧行为：结果卡一直挂着。用户改完模型看到「连接成功」，会以为新配置
+    // 也验证过了——实际那张卡是上一份配置的结论。
+    const user = userEvent.setup();
+    const onTest = vi.fn(() => Promise.resolve({ text: "我是模型", model: "deepseek-chat" }));
+    const { rerenderCard } = renderCard({ onTest });
+
+    await user.click(screen.getByRole("button", { name: "测试连接" }));
+    expect(await screen.findByText("连接成功")).toBeInTheDocument();
+
+    rerenderCard({
+      form: makeForm({
+        provider: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        model: "gemini-2.5-flash",
+      }),
+      onTest,
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("连接成功")).not.toBeInTheDocument();
+    });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("测试期间切换协议：迟到的成功结果不再写回结果卡", async () => {
+    const user = userEvent.setup();
+    const gate = deferred<TestResult>();
+    const onTest = vi.fn(() => gate.promise);
+    const { rerenderCard } = renderCard({ onTest });
+
+    await user.click(screen.getByRole("button", { name: "测试连接" }));
+
+    rerenderCard({
+      form: makeForm({
+        provider: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        model: "claude-sonnet-5-5",
+      }),
+      onTest,
+    });
+    await act(async () => {
+      gate.resolve({ text: "旧配置的答案", model: "deepseek-chat" });
+    });
+
+    expect(screen.queryByText("连接成功")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("onTest 抛错：结果卡显示「连接失败」和异常原因，而不是毫无反馈", async () => {
+    const user = userEvent.setup();
+    renderCard({
+      onTest: vi.fn(() => Promise.reject(new Error("IPC 断开"))),
+    });
+
+    await user.click(screen.getByRole("button", { name: "测试连接" }));
+
+    const result = await screen.findByRole("status");
+    expect(result).toHaveClass("is-error");
+    expect(screen.getByText("连接失败")).toBeInTheDocument();
+    expect(screen.getByText("测试连接异常：IPC 断开")).toBeInTheDocument();
   });
 });

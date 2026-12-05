@@ -57,16 +57,31 @@ export default function VersionCard() {
     void (async () => {
       const result = await safeInvoke<string>("app_version");
       if (!active) return;
-      if (result.ok && typeof result.data === "string") setAppVersion(result.data);
-      else setVersionFailed(true);
+      if (result.ok && typeof result.data === "string" && result.data) {
+        setAppVersion(result.data);
+      } else {
+        // 非字符串 / 空串同样视为读取失败：否则界面永远停在「读取中…」，
+        // 用户会以为界面坏了。
+        setVersionFailed(true);
+      }
     })();
     return () => {
       active = false;
     };
   }, []);
 
+  /**
+   * 更新流程进行中（或安装程序已启动）：检查与更新按钮都不再接受点击。
+   *
+   * 失败（error）**不算**进行中：下载/安装失败后必须让用户能重试，
+   * 否则两个按钮会永久禁用，只能重启软件。
+   */
+  const updateRunning =
+    updatePhase === "downloading" ||
+    updatePhase === "installing" ||
+    updatePhase === "done";
   /** 检查进行中、或更新流程未结束时，检查按钮都不再接受点击。 */
-  const busy = checkPhase === "checking" || updatePhase !== "idle";
+  const busy = checkPhase === "checking" || updateRunning;
 
   const runCheck = useCallback(async () => {
     setCheckPhase("checking");
@@ -170,7 +185,7 @@ export default function VersionCard() {
                 type="button"
                 className="primary"
                 onClick={() => void runUpdate()}
-                disabled={updatePhase !== "idle"}
+                disabled={updateRunning}
               >
                 {updatePhase === "downloading"
                   ? "下载中…"

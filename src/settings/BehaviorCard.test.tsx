@@ -1,8 +1,17 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+// @ts-expect-error 测试环境没有 @types/node；vitest 运行在 Node 里，运行时可用。
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import BehaviorCard from "./BehaviorCard";
 import { EMPTY_SETTINGS, type Settings } from "./types";
+
+/**
+ * CSS 守卫：jsdom 不加载样式表，Vitest 又把 .css 模块替成空串（?raw 也一样），
+ * 所以直接从磁盘读源文件。
+ */
+// @ts-expect-error 测试环境没有 @types/node（process 由 vitest 的 Node 运行时提供）
+const APP_CSS = readFileSync(`${process.cwd()}/src/App.css`, "utf8");
 
 function makeForm(overrides: Partial<Settings> = {}): Settings {
   return { ...EMPTY_SETTINGS, ...overrides };
@@ -181,5 +190,20 @@ describe("BehaviorCard —— 不再暴露无效设置", () => {
     expect(container.querySelector("#stt-language")).toBeNull();
     expect(screen.queryByText(/识别语言/)).not.toBeInTheDocument();
     expect(screen.queryByText(/语音识别语言/)).not.toBeInTheDocument();
+  });
+});
+
+describe("BehaviorCard —— 滑块与复选框布局样式守卫", () => {
+  it(".field-label-row 是横向布局：数值在标签右侧，复选框不另起一行", () => {
+    // 全局 label 是 column（标签在输入框上方）。.field-label-row 漏写
+    // flex-direction: row 时，88% 会掉到标签下面、复选框变成 40px 高的输入框。
+    const rule = APP_CSS.match(/\.field-label-row\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(rule).toContain("flex-direction: row");
+  });
+
+  it("原生复选框不被全局 input 规则（min-height: 40px）撑高", () => {
+    const rule = APP_CSS.match(/input\[type="checkbox"\]\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(rule).toContain("min-height: 0");
+    expect(rule).toContain("height: 16px");
   });
 });

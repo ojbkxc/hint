@@ -502,9 +502,12 @@ label {
   color: var(--text-muted);
 }
 
-/* 标签右侧带数值（滑块用）：两端对齐，数值与标签同一基线。 */
+/* 标签右侧带数值（滑块用）：两端对齐，数值与标签同一基线。
+   必须显式写 row：全局 label 是 column（标签在输入框上方），
+   漏掉这一行会把百分比/复选框挤到文字下面。 */
 .field-label-row {
   display: flex;
+  flex-direction: row;
   align-items: baseline;
   justify-content: space-between;
   gap: var(--space-2);
@@ -586,6 +589,19 @@ textarea,
   padding: var(--space-2) var(--space-3);
   line-height: 1.6;
   resize: vertical;
+}
+
+/* 复选框：上面的全局 input 规则（min-height: 40px + 内边距 + 背景/描边）
+   是给文本框写的，套到原生复选框上会把它撑成 13×40 的高条。
+   收回原生尺寸，只保留主题色。 */
+input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  padding: 0;
+  flex: 0 0 auto;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 input:hover:not(:focus),
@@ -1071,6 +1087,22 @@ button.preset.active {
   font-size: var(--font-sm);
   line-height: 1.6;
   color: var(--danger-text);
+}
+
+/* 内联错误行（结果卡 / 检查更新失败）：与 .error-text 同一套语义色。
+   这两个类名此前只在 JSX 里出现、样式表没有定义，错误文案会以正文色
+   显示，用户看不出「失败」与普通说明的区别。 */
+.status-error {
+  margin: 0;
+  font-size: var(--font-sm);
+  line-height: 1.6;
+  color: var(--danger-text);
+  word-break: break-word;
+}
+
+/* 结果卡内的错误行：与上方的结论行拉开一点距离。 */
+.test-result-error {
+  margin-top: 6px;
 }
 
 .muted {

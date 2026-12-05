@@ -352,6 +352,89 @@ describe("useSessionControl —— stop", () => {
   });
 });
 
+describe("useSessionControl —— 竞态：异步结果不覆盖更新的状态", () => {
+  it("start 失败时若会话已在运行（事件已到），保持运行态而不是打成 error", async () => {
+    // 回归：后端对「授权门禁拒绝」等失败**故意不发 status=error**（见 lib.rs：
+    // status=error 会把前端的「结束面试」按钮禁掉）。旧实现收到 Err 就兜底
+    // 写 error，把仍在监听的会话判成未运行——结束按钮变灰，用户停不掉会话。
+    backend.state.handler = () => Promise.reject("授权已过期，请重新激活");
+    const { result } = await mount();
+    emitStatus({ state: "listening", message: "监听中" });
+
+    act(() => {
+      result.current.start();
+    });
+    await flush();
+    expect(result.current.state).toBe("listening");
+    expect(result.current.running).toBe(true);
+    expect(result.current.error).toBe("授权已过期，请重新激活");
+  });
+
+  it("start 期间收到 idle（停止已排队）后，命令成功也不回写成 connecting", async () => {
+    // 回归：启动中按 Ctrl+Shift+R 会在生命周期队列里排一个 Stop。若 idle 事件
+    // 先于命令响应到达，旧实现把它回写成 connecting，之后没有任何事件——界面
+    // 永远停在「正在启动语音引擎…」。
+    const pending = deferred<unknown>();
+    backend.state.handler = () => pending.promise;
+    const { result } = await mount();
+
+    act(() => {
+      result.current.start();
+    });
+    expect(result.current.state).toBe("connecting");
+    emitStatus({ state: "idle", message: "会话已结束" });
+
+    await act(async () => {
+      pending.resolve(9);
+    });
+    await flush();
+    expect(result.current.state).toBe("idle");
+    expect(result.current.running).toBe(false);
+    expect(result.current.sessionId).toBeNull();
+    expect(result.current.notice).toBe("会话已结束");
+  });
+
+  it("start 期间收到 ready 时，命令成功不回写成 connecting", async () => {
+    const pending = deferred<unknown>();
+    backend.state.handler = () => pending.promise;
+    const { result } = await mount();
+
+    act(() => {
+      result.current.start();
+    });
+    emitStatus({ state: "ready", message: "已就绪" });
+
+    await act(async () => {
+      pending.resolve(3);
+    });
+    await flush();
+    expect(result.current.state).toBe("ready");
+    expect(result.current.running).toBe(true);
+  });
+
+  it("stop 返回前新会话已进入 listening 时，不把状态回写成 idle", async () => {
+    // 回归：结束中经热键/托盘又开了新会话（后端先发 idle 再发 listening）。
+    // 旧实现无条件写 idle，把真实在跑的新会话判成已结束，且没有后续事件纠正。
+    const pending = deferred<unknown>();
+    backend.state.handler = () => pending.promise;
+    const { result } = await mount();
+    emitStatus({ state: "listening", message: "第一场" });
+
+    act(() => {
+      result.current.stop();
+    });
+    emitStatus({ state: "listening", message: "新会话已开始" });
+
+    await act(async () => {
+      pending.resolve(null);
+    });
+    await flush();
+    expect(result.current.state).toBe("listening");
+    expect(result.current.running).toBe(true);
+    expect(result.current.notice).toBe("新会话已开始");
+  });
+});
+
 describe("useSessionControl —— 卸载后不写状态", () => {
   it("命令返回前卸载，不再更新状态", async () => {
     const pending = deferred<unknown>();

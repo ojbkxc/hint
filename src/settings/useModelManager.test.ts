@@ -142,8 +142,17 @@ describe("useModelManager —— 首次状态读取与归一化", () => {
     expect(result.current.view.error).toBe("读取模型状态失败：命令不存在");
   });
 
-  it("进度事件把视图切到 downloading 并更新字节数/来源", async () => {
+  it("下载在途时进度事件把视图切到 downloading 并更新字节数/来源", async () => {
+    // 进度事件只可能出现在 prepare_model 在途期间（后端只有这个命令会发事件），
+    // 所以先发起一个挂起的下载，再灌进度。
+    const gate = deferred<boolean>();
+    backend.state.handler = (command) =>
+      command === "prepare_model" ? gate.promise : Promise.resolve({ phase: "unprepared" });
     const { result } = await mount();
+
+    act(() => {
+      void result.current.download();
+    });
     emitProgress({
       step: "model",
       resource: "model.int8.onnx",
@@ -161,10 +170,22 @@ describe("useModelManager —— 首次状态读取与归一化", () => {
       source: "https://hf-mirror.com",
       error: "",
     });
+
+    // 收尾：让在途命令返回，别把悬挂 Promise 留给后续用例。
+    await act(async () => {
+      gate.resolve(false);
+    });
   });
 
-  it("进度事件缺字段时保留旧值，非 record 的 payload 忽略", async () => {
+  it("下载在途时进度事件缺字段保留旧值，非 record 的 payload 忽略", async () => {
+    const gate = deferred<boolean>();
+    backend.state.handler = (command) =>
+      command === "prepare_model" ? gate.promise : Promise.resolve({ phase: "unprepared" });
     const { result } = await mount();
+    act(() => {
+      void result.current.download();
+    });
+
     emitProgress({ completedBytes: 100, resource: "x.onnx" });
     emitProgress({ completedBytes: 200 });
     expect(result.current.view.resource).toBe("x.onnx");
@@ -173,6 +194,43 @@ describe("useModelManager —— 首次状态读取与归一化", () => {
     emitProgress("bad-payload");
     expect(result.current.view.resource).toBe("x.onnx");
     expect(result.current.view.completedBytes).toBe(200);
+
+    await act(async () => {
+      gate.resolve(false);
+    });
+  });
+
+  it("下载完成后的迟到进度事件不会把就绪视图拉回「下载中」", async () => {
+    // 真机时序：最后一条 100% 进度事件和 invoke 响应走两条 IPC 通道，
+    // 事件可能后到。旧实现会无条件把 phase 改回 downloading —— 之后没有
+    // 任何事件/命令再纠正它，界面永远停在下载中（就绪判断、rail 徽标全错）。
+    backend.state.handler = (command) => {
+      if (command === "prepare_model") return Promise.resolve(true);
+      return Promise.resolve({ phase: "ready", modelDir: "D:\\m" });
+    };
+    const { result } = await mount();
+    await act(async () => {
+      await result.current.download();
+    });
+    expect(result.current.view.phase).toBe("ready");
+
+    emitProgress({ step: "model", completedBytes: 100, totalBytes: 100 });
+    expect(result.current.view.phase).toBe("ready");
+  });
+
+  it("取消后的迟到进度事件不会复活「下载中」", async () => {
+    backend.state.handler = (command) => {
+      if (command === "prepare_model") return Promise.resolve(false);
+      return Promise.resolve({ phase: "unprepared", downloadedBytes: 10 });
+    };
+    const { result } = await mount();
+    await act(async () => {
+      await result.current.download();
+    });
+    expect(result.current.view.phase).toBe("unprepared");
+
+    emitProgress({ completedBytes: 20, totalBytes: 100 });
+    expect(result.current.view.phase).toBe("unprepared");
   });
 });
 
@@ -275,7 +333,7 @@ describe("useModelManager —— download 状态机", () => {
     expect(result.current.notice).toBe("模型下载未完成：无关错误");
   });
 
-  it("回读失败且当前是 downloading 时保留 downloading（不被错误覆盖）", async () => {
+  it("下载失败且回读也失败时，最终错误仍是下载错误且不卡在「下载中」", async () => {
     backend.state.handler = (command) => {
       if (command === "prepare_model") return Promise.reject("磁盘满");
       return Promise.reject("状态接口挂了");
@@ -288,10 +346,29 @@ describe("useModelManager —— download 状态机", () => {
     await act(async () => {
       await result.current.download();
     });
-    // download 先置 downloading，refresh 失败按「downloading 保留」分支处理，
-    // 最终 error 字段是命令错误而不是读取错误
+    // 命令已经结束（失败），phase 不能停在 downloading 假装还在下载；
+    // 最终 error 字段是命令错误而不是读取错误。
+    expect(result.current.view.phase).toBe("error");
     expect(result.current.view.error).toBe("模型下载失败：磁盘满");
     expect(result.current.notice).toBe("模型下载未完成：磁盘满");
+  });
+
+  it("下载命令已结束但回读状态失败：不再把视图卡在「下载中」", async () => {
+    let statusCalls = 0;
+    backend.state.handler = (command) => {
+      if (command === "prepare_model") return Promise.resolve(true);
+      statusCalls += 1;
+      // 首次（挂载时）成功，下载结束后的回读失败。
+      return statusCalls === 1
+        ? Promise.resolve({ phase: "unprepared" })
+        : Promise.reject("状态接口挂了");
+    };
+    const { result } = await mount();
+    await act(async () => {
+      await result.current.download();
+    });
+    expect(result.current.view.phase).toBe("error");
+    expect(result.current.view.error).toBe("读取模型状态失败：状态接口挂了");
   });
 });
 
@@ -465,6 +542,38 @@ describe("useModelManager —— 并发保护与清理", () => {
       await result.current.refresh();
     });
     expect(calls).toBe(3);
+  });
+
+  it("下载在途时重复触发 download 只发一次 prepare_model", async () => {
+    // 兜底防重复提交：按钮在 downloading 态会切成「取消下载」，但快速重复
+    // 触发（或未来的新入口）不该把第二条命令打到后端再弹「模型下载已在进行中」。
+    const gate = deferred<boolean>();
+    let prepareCalls = 0;
+    backend.state.handler = (command) => {
+      if (command === "prepare_model") {
+        prepareCalls += 1;
+        return gate.promise;
+      }
+      return Promise.resolve({ phase: "unprepared" });
+    };
+    const { result } = await mount();
+
+    act(() => {
+      void result.current.download();
+    });
+    act(() => {
+      void result.current.download();
+    });
+    await waitFor(() => {
+      expect(prepareCalls).toBe(1);
+    });
+    expect(result.current.busy).toBe(true);
+
+    await act(async () => {
+      gate.resolve(false);
+    });
+    expect(prepareCalls).toBe(1);
+    expect(result.current.busy).toBe(false);
   });
 
   it("卸载后不再把状态写回（进度事件也不会泄漏）", async () => {

@@ -145,6 +145,55 @@ describe("DevicesCard —— 刷新按钮", () => {
     expect(screen.getByText(/请确认麦克风未被其它程序独占/)).toBeInTheDocument();
   });
 
+  it("loadDevices 抛异常时按钮恢复可用并显示错误，不卡死在「检测中…」", async () => {
+    // 回归：loadDevices 是外部注入的 prop。真抛异常时旧实现没有 finally，
+    // loading 永远停在 true——刷新按钮永久禁用，只能重启窗口。
+    const loadDevices = vi
+      .fn<() => Promise<Devices>>()
+      .mockImplementationOnce(() => Promise.reject(new Error("音频服务崩溃")));
+    renderCard({ loadDevices });
+
+    await waitFor(() => {
+      expect(screen.getByText("读取设备失败：音频服务崩溃")).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "刷新设备" })).toBeEnabled();
+  });
+
+  it("失败后重试：进入检测中时旧错误先清掉，而不是一直挂着旧报错", async () => {
+    const user = userEvent.setup();
+    let release!: (value: Devices) => void;
+    const loadDevices = vi
+      .fn<() => Promise<Devices>>()
+      .mockImplementationOnce(() => Promise.resolve(devices()))
+      .mockImplementationOnce(() =>
+        Promise.resolve({ inputs: [], outputs: [], error: "设备被独占" }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Devices>((resolve) => {
+            release = resolve;
+          }),
+      );
+    renderCard({ loadDevices });
+
+    await waitFor(() => {
+      expect(loadDevices).toHaveBeenCalledTimes(1);
+    });
+    await user.click(screen.getByRole("button", { name: "刷新设备" }));
+    await waitFor(() => {
+      expect(screen.getByText("读取设备失败：设备被独占")).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "刷新设备" }));
+    expect(screen.queryByText("读取设备失败：设备被独占")).not.toBeInTheDocument();
+    expect(screen.getByText("正在检测音频设备…")).toBeInTheDocument();
+
+    release(devices());
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "刷新设备" })).toBeEnabled();
+    });
+  });
+
   it("设备列表为空时给空状态，而不是错误", async () => {
     const loadDevices = vi.fn(() =>
       Promise.resolve({ inputs: [], outputs: [], error: "" }),
@@ -226,6 +275,28 @@ describe("DevicesCard —— 选项与选择", () => {
     });
     expect(micSelect().value).toBe("");
     expect(outputSelect().value).toBe("");
+  });
+
+  it("电话模式：采集方式显示单通道，并说明系统输出不参与采集", async () => {
+    // 回归：电话模式实际只采麦克风（SessionCard 同口径），本卡却恒显示
+    // 「双通道（麦克风 + loopback）」并称对方声音来自系统输出——文案与行为相反。
+    renderCard({ form: makeForm({ interviewMode: "phone" }) });
+    await waitFor(() => {
+      expect(within(micSelect()).getByText("内置麦克风")).toBeInTheDocument();
+    });
+
+    expect(screen.getByText("单通道（仅麦克风）")).toBeInTheDocument();
+    expect(screen.queryByText("双通道（麦克风 + loopback）")).not.toBeInTheDocument();
+    expect(screen.getByText(/系统输出不参与采集/)).toBeInTheDocument();
+  });
+
+  it("视频模式：采集方式仍是双通道", async () => {
+    renderCard({ form: makeForm({ interviewMode: "video" }) });
+    await waitFor(() => {
+      expect(within(micSelect()).getByText("内置麦克风")).toBeInTheDocument();
+    });
+    expect(screen.getByText("双通道（麦克风 + loopback）")).toBeInTheDocument();
+    expect(screen.getByText(/双通道电平条在浮层底部实时跳动才算通过/)).toBeInTheDocument();
   });
 });
 
