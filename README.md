@@ -4,12 +4,11 @@
 
 hint 同时监听麦克风与系统播放的声音，分别转成文字，判断面试官提出的问题，并结合你事先准备的简历、项目资料与通用题库，生成一段可以直接照着说的回答。
 
-> 本仓库仅存放已编译的安装包与校验文件，**源码不公开**。
-
 ## 下载
 
-- 最新安装包：见 [Releases](../../releases/latest)
-- 文件名形如 `hint_<版本>_x64-setup.exe`
+- **直接下载最新版**：[hint-latest-setup.exe](https://github.com/ojbkxc/hint/releases/latest/download/hint-latest-setup.exe)
+- 版本页（含历史版本与 `SHA256SUMS.txt`）：[Releases](../../releases/latest)
+- 版本化文件名形如 `hint_<版本>_x64-setup.exe`
 - 每个版本同时提供 `SHA256SUMS.txt`，下载后可校验完整性：
 
   ```bash
@@ -47,5 +46,3 @@ hint 同时监听麦克风与系统播放的声音，分别转成文字，判断
 ## 反馈
 
 遇到问题请通过你获取安装包的渠道联系作者。请勿在公开区域粘贴凭据、崩溃日志中的隐私片段或完整录音。
-
-> 源码为私有仓库，不对外公开；本仓库不接受源码相关提问。
