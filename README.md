@@ -6,16 +6,24 @@ hint 同时监听麦克风与系统播放的声音，分别转成文字，判断
 
 ## 下载
 
-- **直接下载最新版**：[hint-latest-setup.exe](https://github.com/ojbkxc/hint/releases/latest/download/hint-latest-setup.exe)
-- 版本页（含历史版本与 `SHA256SUMS.txt`）：[Releases](../../releases/latest)
-- 版本化文件名形如 `hint_<版本>_x64-setup.exe`
-- 每个版本同时提供 `SHA256SUMS.txt`，下载后可校验完整性：
+### [下载 Windows x64](https://github.com/ojbkxc/hint/releases/latest/download/hint-latest-setup.exe)
 
-  ```bash
-  sha256sum -c SHA256SUMS.txt
-  ```
+[最新版本与更新日期](https://github.com/ojbkxc/hint/releases/latest) · [最新 SHA256SUMS.txt](https://github.com/ojbkxc/hint/releases/latest/download/SHA256SUMS.txt) · [历史版本](https://github.com/ojbkxc/hint/releases)
 
-- 安装为当前用户级，无需管理员权限。
+安装为当前用户级，无需管理员权限。安装前请从**同一个版本的发布页**下载安装包和校验清单；如果下载期间刚好有新版发布，请回到具体版本页重新获取这两份文件。
+
+<details>
+<summary>在 Windows 上校验安装包</summary>
+
+在下载目录用 PowerShell 运行：
+
+```powershell
+Get-FileHash .\hint-latest-setup.exe -Algorithm SHA256
+```
+
+将结果与 `SHA256SUMS.txt` 中**同名文件**的值比较。下载固定版本时，将命令中的文件名换成实际文件名。不一致或未列出时不要运行。SHA-256 一致不等于已验证发布者身份，不要忽略 Windows 的数字签名警告。
+
+</details>
 
 ## 主要功能
 
